@@ -2,7 +2,7 @@
 
 > **Status:** Draft for review — intended for `brave/brave-browser` GitHub Discussions / RFC review
 > **Reference Implementation:** [`rtci-dev/chromium-rtci`](https://github.com/rtci-dev/chromium-rtci) (Chromium `162.0.8225.0`, signed macOS arm64 `.dmg` available in Releases)
-> **WebRTC Engine:** [`rtci-dev/rtci`](https://github.com/rtci-dev/rtci) (`v1.5.1`, MIT / Apache-2.0, pure Rust, sans-I/O)
+> **WebRTC Engine:** [`rtci-dev/rtci`](https://github.com/rtci-dev/rtci) (`v1.6.0`, MIT / Apache-2.0, pure Rust, sans-I/O)
 
 ---
 

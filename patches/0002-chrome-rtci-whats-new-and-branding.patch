@@ -745,7 +745,7 @@ index 64a3b442ad..fefd2c0239 100644
 +    <div class="hero">
 +      <img src="rtci_icon.png" alt="Chromium RTCI">
 +      <div>
-+        <div class="badge">Chromium 162 &middot; Pure-Rust rtci v1.5.1 WebRTC Engine</div>
++        <div class="badge">Chromium 162 &middot; Pure-Rust rtci v1.6.0 WebRTC Engine</div>
 +        <h1>What's New in Chromium RTCI</h1>
 +        <p class="subtitle">
 +          Chromium's C++ libwebrtc PeerConnection, ICE, DTLS, SRTP, and dcSCTP stack has been replaced

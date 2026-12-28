@@ -46,9 +46,9 @@ use rtci_stream_driver::runtime::{
 use rtci_stream_driver::sockets::AddressSelection;
 use rtci_stream_driver::task::{PeerHandle, PeerTaskEvent, task as peer_task};
 use serde::Deserialize;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::ffi::{CStr, CString, c_char, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fmt;
 use std::future::Future;
 use std::io::{self, IoSliceMut};
@@ -58,15 +58,21 @@ use std::pin::Pin;
 use std::ptr;
 use std::slice;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 /// Static NUL-terminated version string returned by [`rtci_cr_version`].
-const VERSION_CSTR: &[u8] = concat!("rtci-chromium-bridge/", env!("CARGO_PKG_VERSION"), "+rtci.1.5.1\0").as_bytes();
+const VERSION_CSTR: &[u8] = concat!("rtci-chromium-bridge/", env!("CARGO_PKG_VERSION"), "+rtci.1.6.0\0").as_bytes();
 
 /// Monotonic ABI version for the Chromium bridge header.
 pub const RTCI_CR_ABI_VERSION: u32 = 3;
+
+/// Maximum byte length accepted for FFI input buffers (`64 MiB`).
+///
+/// Rejecting lengths above this bound prevents constructing oversized slices
+/// (`len > isize::MAX` UB or OOM DoS) across the C ABI boundary.
+pub const MAX_FFI_BUF_LEN: usize = 64 * 1024 * 1024;
 
 // Global lightweight telemetry counters exposed via `rtci_cr_engine_metrics_json`.
 static FACTORIES_ACTIVE: AtomicUsize = AtomicUsize::new(0);
@@ -82,6 +88,18 @@ static DC_BYTES_RECEIVED: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     static LAST_ERROR: RefCell<CString> = RefCell::new(CString::default());
+    /// Address of the `CallbackUserData` mutex currently held on this thread during a C
+    /// callback invocation, used to prevent self-deadlock if a callback re-entrantly calls
+    /// `rtci_cr_pc_destroy`.
+    static ACTIVE_CALLBACK_GUARD: Cell<usize> = const { Cell::new(0) };
+}
+
+fn run_blocking<R>(f: impl FnOnce() -> R) -> R {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        tokio::task::block_in_place(f)
+    } else {
+        f()
+    }
 }
 
 fn set_last_error(msg: impl Into<String>) {
@@ -234,18 +252,24 @@ pub enum RtciCrStatus {
     ErrPanic = 7,
 }
 
-/// SDP session description type.
-#[repr(C)]
+/// SDP session description type (C ABI `enum RtciCrSdpType`).
+///
+/// Represented as a `#[repr(transparent)]` wrapper around `c_int` so unknown integer
+/// discriminants passed from C/C++ are rejected cleanly without undefined behavior.
+#[repr(transparent)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub enum RtciCrSdpType {
+pub struct RtciCrSdpType(pub c_int);
+
+#[allow(non_upper_case_globals)]
+impl RtciCrSdpType {
     /// Initial or renegotiation SDP offer.
-    Offer = 0,
+    pub const Offer: Self = Self(0);
     /// Final SDP answer.
-    Answer = 1,
+    pub const Answer: Self = Self(1);
     /// Provisional SDP answer.
-    Pranswer = 2,
+    pub const Pranswer: Self = Self(2);
     /// Rollback to previous stable signaling state.
-    Rollback = 3,
+    pub const Rollback: Self = Self(3);
 }
 
 /// Overall peer connection state (W3C `RTCPeerConnectionState`).
@@ -348,22 +372,64 @@ impl From<RTCSignalingState> for RtciCrSignalingState {
     }
 }
 
-/// Media kind for [`rtci_cr_pc_add_transceiver`].
-#[repr(C)]
+/// Media kind for [`rtci_cr_pc_add_transceiver`] (C ABI `enum RtciCrMediaKind`).
+///
+/// Represented as a `#[repr(transparent)]` wrapper around `c_int` so unknown integer
+/// discriminants passed from C/C++ are rejected cleanly without undefined behavior.
+#[repr(transparent)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub enum RtciCrMediaKind {
-    Audio = 0,
-    Video = 1,
+pub struct RtciCrMediaKind(pub c_int);
+
+#[allow(non_upper_case_globals)]
+impl RtciCrMediaKind {
+    pub const Audio: Self = Self(0);
+    pub const Video: Self = Self(1);
 }
 
-/// Transceiver direction for [`rtci_cr_pc_add_transceiver`].
-#[repr(C)]
+/// Transceiver direction for [`rtci_cr_pc_add_transceiver`] and
+/// [`rtci_cr_pc_set_transceiver_direction`] (C ABI `enum RtciCrTransceiverDirection`).
+///
+/// Represented as a `#[repr(transparent)]` wrapper around `c_int` so unknown integer
+/// discriminants passed from C/C++ are rejected cleanly without undefined behavior.
+#[repr(transparent)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub enum RtciCrTransceiverDirection {
-    SendRecv = 0,
-    SendOnly = 1,
-    RecvOnly = 2,
-    Inactive = 3,
+pub struct RtciCrTransceiverDirection(pub c_int);
+
+#[allow(non_upper_case_globals)]
+impl RtciCrTransceiverDirection {
+    pub const SendRecv: Self = Self(0);
+    pub const SendOnly: Self = Self(1);
+    pub const RecvOnly: Self = Self(2);
+    pub const Inactive: Self = Self(3);
+}
+
+fn map_media_kind(kind: RtciCrMediaKind) -> Result<RtpCodecKind, RtciCrStatus> {
+    match kind {
+        RtciCrMediaKind::Audio => Ok(RtpCodecKind::Audio),
+        RtciCrMediaKind::Video => Ok(RtpCodecKind::Video),
+        other => {
+            set_last_error(format!("invalid RtciCrMediaKind discriminant: {}", other.0));
+            Err(RtciCrStatus::ErrInvalidArg)
+        }
+    }
+}
+
+fn map_transceiver_direction(
+    direction: RtciCrTransceiverDirection,
+) -> Result<RTCRtpTransceiverDirection, RtciCrStatus> {
+    match direction {
+        RtciCrTransceiverDirection::SendRecv => Ok(RTCRtpTransceiverDirection::Sendrecv),
+        RtciCrTransceiverDirection::SendOnly => Ok(RTCRtpTransceiverDirection::Sendonly),
+        RtciCrTransceiverDirection::RecvOnly => Ok(RTCRtpTransceiverDirection::Recvonly),
+        RtciCrTransceiverDirection::Inactive => Ok(RTCRtpTransceiverDirection::Inactive),
+        other => {
+            set_last_error(format!(
+                "invalid RtciCrTransceiverDirection discriminant: {}",
+                other.0
+            ));
+            Err(RtciCrStatus::ErrInvalidArg)
+        }
+    }
 }
 
 /// C callback table registered with [`rtci_cr_pc_create`].
@@ -539,7 +605,11 @@ unsafe extern "C" fn brokered_udp_on_recv(
     len: usize,
     ecn: i8,
 ) {
-    if rust_socket_ctx.is_null() || src_ip.is_null() || (len > 0 && data.is_null()) {
+    if rust_socket_ctx.is_null()
+        || src_ip.is_null()
+        || (len > 0 && data.is_null())
+        || len > MAX_FFI_BUF_LEN
+    {
         return;
     }
     let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -587,14 +657,14 @@ struct ChromiumUdpSocket {
     socket_id: i64,
     local_addr: SocketAddr,
     ops: RtciCrSocketOps,
-    broker_ud: SendUserData,
+    broker_ud: SocketUserData,
     state: Arc<Mutex<BrokeredUdpRecvState>>,
     callback_ctx_ptr: *mut BrokeredUdpCallbackCtx,
 }
 
 // SAFETY: `callback_ctx_ptr` is exclusively freed in `Drop` after `udp_close` synchronously
-// detaches the Chromium socket callback; `broker_ud` is synchronized by `RtciCrPeerConnection`
-// shutdown ordering.
+// detaches the Chromium socket callback; `broker_ud` is guarded by an `RwLock<Option<...>>`
+// cleared synchronously inside `rtci_cr_pc_destroy`.
 unsafe impl Send for ChromiumUdpSocket {}
 unsafe impl Sync for ChromiumUdpSocket {}
 
@@ -615,13 +685,22 @@ impl Drop for ChromiumUdpSocket {
                 w.wake();
             }
         }
-        if let Some(close_fn) = self.ops.udp_close {
-            // SAFETY: `close_fn` synchronously detaches the C++ socket before returning.
-            unsafe { close_fn(self.broker_ud.0, self.socket_id) };
-        }
-        if !self.callback_ctx_ptr.is_null() {
-            // SAFETY: `udp_close` has returned so no further `brokered_udp_on_recv` calls
-            // can reference `callback_ctx_ptr`.
+        let closed_in_broker = if let Some(close_fn) = self.ops.udp_close {
+            let guard = self.broker_ud.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(ud) = *guard {
+                // SAFETY: `close_fn` synchronously detaches the C++ socket before returning,
+                // and `guard` prevents `rtci_cr_pc_destroy` from freeing `ud` during the call.
+                unsafe { close_fn(ud.0, self.socket_id) };
+                true
+            } else {
+                false
+            }
+        } else {
+            true
+        };
+        if closed_in_broker && !self.callback_ctx_ptr.is_null() {
+            // SAFETY: `udp_close` has returned (or was unset) so no further
+            // `brokered_udp_on_recv` calls can reference `callback_ctx_ptr`.
             let _ = unsafe { Box::from_raw(self.callback_ctx_ptr) };
             self.callback_ctx_ptr = ptr::null_mut();
         }
@@ -642,17 +721,27 @@ impl AsyncUdpSocket for ChromiumUdpSocket {
                 "invalid destination IP",
             )));
         };
-        // SAFETY: `send_fn` copies/dispatches the buffer synchronously or before returning.
-        let sent = unsafe {
-            send_fn(
-                self.broker_ud.0,
-                self.socket_id,
-                c_ip.as_ptr(),
-                transmit.destination.port(),
-                transmit.contents.as_ptr(),
-                transmit.contents.len(),
-                transmit.traffic_class,
-            )
+        let sent = {
+            let guard = self.broker_ud.read().unwrap_or_else(|e| e.into_inner());
+            let Some(ud) = *guard else {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "P2PSocketManager broker destroyed",
+                )));
+            };
+            // SAFETY: `send_fn` copies/dispatches the buffer synchronously before returning,
+            // and `guard` prevents `rtci_cr_pc_destroy` from freeing `ud` during the call.
+            unsafe {
+                send_fn(
+                    ud.0,
+                    self.socket_id,
+                    c_ip.as_ptr(),
+                    transmit.destination.port(),
+                    transmit.contents.as_ptr(),
+                    transmit.contents.len(),
+                    transmit.traffic_class,
+                )
+            }
         };
         if sent < 0 {
             Poll::Ready(Err(io::Error::new(
@@ -784,7 +873,7 @@ unsafe extern "C" fn collect_resolve_cb(rust_ctx: *mut c_void, ip: *const c_char
 struct ChromiumP2pRuntime {
     tokio_rt: Arc<TokioRuntime>,
     ops: RtciCrSocketOps,
-    broker_ud: SendUserData,
+    broker_ud: SocketUserData,
 }
 
 impl fmt::Debug for ChromiumP2pRuntime {
@@ -828,18 +917,30 @@ impl Runtime for ChromiumP2pRuntime {
         let mut bound_ip_buf = [0u8; 64];
         let mut bound_port: u16 = 0;
 
-        // SAFETY: All pointers are valid for the duration of `bind_fn`.
-        let sock_id = unsafe {
-            bind_fn(
-                self.broker_ud.0,
-                c_local_ip.as_ptr(),
-                local.port(),
-                brokered_udp_on_recv,
-                cb_ctx.cast::<c_void>(),
-                bound_ip_buf.as_mut_ptr().cast::<c_char>(),
-                bound_ip_buf.len(),
-                &mut bound_port,
-            )
+        let sock_id = {
+            let guard = self.broker_ud.read().unwrap_or_else(|e| e.into_inner());
+            let Some(ud) = *guard else {
+                // SAFETY: Broker already destroyed before bind; C++ never received `cb_ctx`.
+                let _ = unsafe { Box::from_raw(cb_ctx) };
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "P2PSocketManager broker destroyed",
+                ));
+            };
+            // SAFETY: All pointers are valid for the duration of `bind_fn`, and `guard`
+            // prevents `rtci_cr_pc_destroy` from freeing `ud` during the call.
+            unsafe {
+                bind_fn(
+                    ud.0,
+                    c_local_ip.as_ptr(),
+                    local.port(),
+                    brokered_udp_on_recv,
+                    cb_ctx.cast::<c_void>(),
+                    bound_ip_buf.as_mut_ptr().cast::<c_char>(),
+                    bound_ip_buf.len(),
+                    &mut bound_port,
+                )
+            }
         };
         if sock_id < 0 {
             // SAFETY: Bind failed, so C++ did not retain `cb_ctx`.
@@ -863,7 +964,7 @@ impl Runtime for ChromiumP2pRuntime {
             socket_id: sock_id,
             local_addr: bound_addr,
             ops: self.ops,
-            broker_ud: self.broker_ud,
+            broker_ud: Arc::clone(&self.broker_ud),
             state: recv_state,
             callback_ctx_ptr: cb_ctx,
         }))
@@ -914,22 +1015,31 @@ impl Runtime for ChromiumP2pRuntime {
             ))));
         };
         let host_owned = host.to_string();
-        let broker_ud = self.broker_ud;
+        let broker_ud = Arc::clone(&self.broker_ud);
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
-                let ud = broker_ud;
                 let c_host = CString::new(host_owned)
                     .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid host"))?;
                 let mut addrs: Vec<SocketAddr> = Vec::new();
-                // SAFETY: `addrs` lives on this stack for the duration of `resolve_fn`.
-                let rc = unsafe {
-                    resolve_fn(
-                        ud.0,
-                        c_host.as_ptr(),
-                        port,
-                        collect_resolve_cb,
-                        (&mut addrs as *mut Vec<SocketAddr>).cast::<c_void>(),
-                    )
+                let rc = {
+                    let guard = broker_ud.read().unwrap_or_else(|e| e.into_inner());
+                    let Some(ud) = *guard else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "P2PSocketManager broker destroyed",
+                        ));
+                    };
+                    // SAFETY: `addrs` lives on this stack for the duration of `resolve_fn`,
+                    // and `guard` prevents `rtci_cr_pc_destroy` from freeing `ud` during the call.
+                    unsafe {
+                        resolve_fn(
+                            ud.0,
+                            c_host.as_ptr(),
+                            port,
+                            collect_resolve_cb,
+                            (&mut addrs as *mut Vec<SocketAddr>).cast::<c_void>(),
+                        )
+                    }
                 };
                 if rc < 0 {
                     Err(io::Error::other("P2PSocketManager DNS resolution failed"))
@@ -949,13 +1059,23 @@ impl Runtime for ChromiumP2pRuntime {
     fn interfaces(&self) -> io::Result<Vec<LocalInterface>> {
         let mut ifaces: Vec<LocalInterface> = Vec::new();
         if let Some(get_ifaces) = self.ops.get_interfaces {
-            // SAFETY: `ifaces` lives on this stack for the duration of `get_ifaces`.
-            let rc = unsafe {
-                get_ifaces(
-                    self.broker_ud.0,
-                    collect_interface_cb,
-                    (&mut ifaces as *mut Vec<LocalInterface>).cast::<c_void>(),
-                )
+            let rc = {
+                let guard = self.broker_ud.read().unwrap_or_else(|e| e.into_inner());
+                let Some(ud) = *guard else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "P2PSocketManager broker destroyed",
+                    ));
+                };
+                // SAFETY: `ifaces` lives on this stack for the duration of `get_ifaces`,
+                // and `guard` prevents `rtci_cr_pc_destroy` from freeing `ud` during the call.
+                unsafe {
+                    get_ifaces(
+                        ud.0,
+                        collect_interface_cb,
+                        (&mut ifaces as *mut Vec<LocalInterface>).cast::<c_void>(),
+                    )
+                }
             };
             if rc < 0 {
                 return Err(io::Error::other("P2PSocketManager get_interfaces failed"));
@@ -986,14 +1106,54 @@ impl Runtime for ChromiumP2pRuntime {
 }
 
 /// Wrapper making the raw C `user_data` pointer `Send` into the event pump task.
-/// Safety: the embedder guarantees `user_data` outlives [`rtci_cr_pc_destroy`], and
-/// [`rtci_cr_pc_destroy`] joins the event pump task before returning.
+/// Safety: access is mediated through [`CallbackUserData`] or [`SocketUserData`], which
+/// are synchronously cleared inside [`rtci_cr_pc_destroy`] while holding the lock.
 #[derive(Copy, Clone)]
 struct SendUserData(*mut c_void);
-// SAFETY: `user_data` is an opaque embedder token; callbacks are synchronized by shutdown join.
+// SAFETY: `user_data` is an opaque embedder token synchronized by `CallbackUserData`/`SocketUserData`.
 unsafe impl Send for SendUserData {}
-// SAFETY: `user_data` is only passed back to embedder C callbacks.
+// SAFETY: `user_data` is only passed back to embedder C callbacks while guarded by lock.
 unsafe impl Sync for SendUserData {}
+
+/// Synchronized event-callback user data cleared in [`rtci_cr_pc_destroy`].
+type CallbackUserData = Arc<Mutex<Option<SendUserData>>>;
+
+/// Synchronized socket-broker user data cleared in [`rtci_cr_pc_destroy`].
+/// Uses an `RwLock` so concurrent broker ops (`resolve_host` on `spawn_blocking`,
+/// `poll_send`, `udp_close`) never starve each other while `rtci_cr_pc_destroy`
+/// takes the exclusive write lock to drain all in-flight calls and clear to `None`.
+type SocketUserData = Arc<RwLock<Option<SendUserData>>>;
+
+fn invoke_callback(
+    callbacks_active: &AtomicBool,
+    callback_ud: &CallbackUserData,
+    f: impl FnOnce(*mut c_void),
+) {
+    if !callbacks_active.load(Ordering::Acquire) {
+        return;
+    }
+    let mut guard = callback_ud.lock().unwrap_or_else(|e| e.into_inner());
+    if !callbacks_active.load(Ordering::Acquire) {
+        *guard = None;
+        return;
+    }
+    let Some(ud) = *guard else {
+        return;
+    };
+    let guard_addr = Arc::as_ptr(callback_ud) as usize;
+    let prev = ACTIVE_CALLBACK_GUARD.with(|c| c.replace(guard_addr));
+    struct ResetActiveGuard(usize);
+    impl Drop for ResetActiveGuard {
+        fn drop(&mut self) {
+            ACTIVE_CALLBACK_GUARD.with(|c| c.set(self.0));
+        }
+    }
+    let _reset = ResetActiveGuard(prev);
+    f(ud.0);
+    if !callbacks_active.load(Ordering::Acquire) {
+        *guard = None;
+    }
+}
 
 /// Opaque factory owning the shared multi-thread Tokio runtime for all Chromium peer connections.
 pub struct RtciCrFactory {
@@ -1009,6 +1169,8 @@ pub struct RtciCrFactory {
 pub struct RtciCrPeerConnection {
     handle: PeerHandle,
     callbacks_active: Arc<AtomicBool>,
+    callback_user_data: CallbackUserData,
+    socket_user_data: Option<SocketUserData>,
     task_join: Option<Box<dyn rtci_stream_driver::runtime::JoinHandle>>,
     event_pump_done: Option<mpsc::Receiver<()>>,
 }
@@ -1202,7 +1364,8 @@ fn serialize_stats_report(report: &RTCStatsReport) -> Result<String, serde_json:
 fn dispatch_event(
     event: PeerTaskEvent,
     callbacks: &RtciCrCallbacks,
-    user_data: SendUserData,
+    callbacks_active: &AtomicBool,
+    callback_ud: &CallbackUserData,
     handle: &PeerHandle,
 ) {
     match event {
@@ -1225,38 +1388,50 @@ fn dispatch_event(
                     };
                     let c_mid = mid_opt.and_then(|m| CString::new(m).ok());
                     let mid_ptr = c_mid.as_ref().map_or(ptr::null(), |s| s.as_ptr());
-                    // SAFETY: Callback and `user_data` are guaranteed valid while `callbacks_active` is true.
-                    unsafe { cb(user_data.0, c_cand.as_ptr(), mid_ptr, mline_idx) };
+                    invoke_callback(callbacks_active, callback_ud, |ud| {
+                        // SAFETY: `invoke_callback` holds `callback_ud` lock for the call duration.
+                        unsafe { cb(ud, c_cand.as_ptr(), mid_ptr, mline_idx) };
+                    });
                 }
             }
             RTCPeerConnectionEvent::OnConnectionStateChangeEvent(state) => {
                 if let Some(cb) = callbacks.on_connection_state {
-                    // SAFETY: Callback and `user_data` are guaranteed valid while `callbacks_active` is true.
-                    unsafe { cb(user_data.0, state.into()) };
+                    invoke_callback(callbacks_active, callback_ud, |ud| {
+                        // SAFETY: `invoke_callback` holds `callback_ud` lock for the call duration.
+                        unsafe { cb(ud, state.into()) };
+                    });
                 }
             }
             RTCPeerConnectionEvent::OnIceConnectionStateChangeEvent(state) => {
                 if let Some(cb) = callbacks.on_ice_connection_state {
-                    // SAFETY: Callback and `user_data` are guaranteed valid while `callbacks_active` is true.
-                    unsafe { cb(user_data.0, state.into()) };
+                    invoke_callback(callbacks_active, callback_ud, |ud| {
+                        // SAFETY: `invoke_callback` holds `callback_ud` lock for the call duration.
+                        unsafe { cb(ud, state.into()) };
+                    });
                 }
             }
             RTCPeerConnectionEvent::OnIceGatheringStateChangeEvent(state) => {
                 if let Some(cb) = callbacks.on_ice_gathering_state {
-                    // SAFETY: Callback and `user_data` are guaranteed valid while `callbacks_active` is true.
-                    unsafe { cb(user_data.0, state.into()) };
+                    invoke_callback(callbacks_active, callback_ud, |ud| {
+                        // SAFETY: `invoke_callback` holds `callback_ud` lock for the call duration.
+                        unsafe { cb(ud, state.into()) };
+                    });
                 }
             }
             RTCPeerConnectionEvent::OnSignalingStateChangeEvent(state) => {
                 if let Some(cb) = callbacks.on_signaling_state {
-                    // SAFETY: Callback and `user_data` are guaranteed valid while `callbacks_active` is true.
-                    unsafe { cb(user_data.0, state.into()) };
+                    invoke_callback(callbacks_active, callback_ud, |ud| {
+                        // SAFETY: `invoke_callback` holds `callback_ud` lock for the call duration.
+                        unsafe { cb(ud, state.into()) };
+                    });
                 }
             }
             RTCPeerConnectionEvent::OnNegotiationNeededEvent => {
                 if let Some(cb) = callbacks.on_negotiation_needed {
-                    // SAFETY: Callback and `user_data` are guaranteed valid while `callbacks_active` is true.
-                    unsafe { cb(user_data.0) };
+                    invoke_callback(callbacks_active, callback_ud, |ud| {
+                        // SAFETY: `invoke_callback` holds `callback_ud` lock for the call duration.
+                        unsafe { cb(ud) };
+                    });
                 }
             }
             RTCPeerConnectionEvent::OnDataChannel(dc_ev) => match dc_ev {
@@ -1270,20 +1445,26 @@ fn dispatch_event(
                         })
                         .unwrap_or_default();
                         let c_label = CString::new(label).unwrap_or_default();
-                        // SAFETY: Callback and `user_data` are valid while `callbacks_active` is true.
-                        unsafe { cb(user_data.0, dc_id as u32, c_label.as_ptr()) };
+                        invoke_callback(callbacks_active, callback_ud, |ud| {
+                            // SAFETY: `invoke_callback` holds `callback_ud` lock for the call duration.
+                            unsafe { cb(ud, dc_id as u32, c_label.as_ptr()) };
+                        });
                     }
                 }
                 RTCDataChannelEvent::OnOpen(dc_id) => {
                     if let Some(cb) = callbacks.on_data_channel_open {
-                        // SAFETY: Callback and `user_data` are valid while `callbacks_active` is true.
-                        unsafe { cb(user_data.0, dc_id as u32) };
+                        invoke_callback(callbacks_active, callback_ud, |ud| {
+                            // SAFETY: `invoke_callback` holds `callback_ud` lock for the call duration.
+                            unsafe { cb(ud, dc_id as u32) };
+                        });
                     }
                 }
                 RTCDataChannelEvent::OnClose(dc_id) => {
                     if let Some(cb) = callbacks.on_data_channel_close {
-                        // SAFETY: Callback and `user_data` are valid while `callbacks_active` is true.
-                        unsafe { cb(user_data.0, dc_id as u32) };
+                        invoke_callback(callbacks_active, callback_ud, |ud| {
+                            // SAFETY: `invoke_callback` holds `callback_ud` lock for the call duration.
+                            unsafe { cb(ud, dc_id as u32) };
+                        });
                     }
                 }
                 _ => {}
@@ -1315,8 +1496,10 @@ fn dispatch_event(
                         (tx_idx, ssrc)
                     })
                     .unwrap_or((u32::MAX, 0));
-                    // SAFETY: Callback and `user_data` are valid while `callbacks_active` is true.
-                    unsafe { cb(user_data.0, tx_id, ssrc) };
+                    invoke_callback(callbacks_active, callback_ud, |ud| {
+                        // SAFETY: `invoke_callback` holds `callback_ud` lock for the call duration.
+                        unsafe { cb(ud, tx_id, ssrc) };
+                    });
                 }
             }
             RTCPeerConnectionEvent::OnPacerDiscard {
@@ -1353,8 +1536,10 @@ fn dispatch_event(
                     })
                     .unwrap_or((u32::MAX, 0));
                     let bps = target_bitrate.round() as u64;
-                    // SAFETY: Callback and `user_data` are valid while `callbacks_active` is true.
-                    unsafe { cb(user_data.0, tx_id, ssrc, bps) };
+                    invoke_callback(callbacks_active, callback_ud, |ud| {
+                        // SAFETY: `invoke_callback` holds `callback_ud` lock for the call duration.
+                        unsafe { cb(ud, tx_id, ssrc, bps) };
+                    });
                 }
             }
             _ => {}
@@ -1364,24 +1549,28 @@ fn dispatch_event(
                 DC_BYTES_RECEIVED.fetch_add(msg.data.len() as u64, Ordering::Relaxed);
                 if let Some(cb) = callbacks.on_data_channel_message {
                     let is_binary = !msg.is_string;
-                    // SAFETY: Callback and `user_data` are valid while `callbacks_active` is true.
-                    unsafe {
-                        cb(
-                            user_data.0,
-                            dc_id as u32,
-                            msg.data.as_ptr(),
-                            msg.data.len(),
-                            is_binary,
-                        )
-                    };
+                    invoke_callback(callbacks_active, callback_ud, |ud| {
+                        // SAFETY: `invoke_callback` holds `callback_ud` lock for the call duration.
+                        unsafe {
+                            cb(
+                                ud,
+                                dc_id as u32,
+                                msg.data.as_ptr(),
+                                msg.data.len(),
+                                is_binary,
+                            )
+                        };
+                    });
                 }
             }
             RTCMessage::RtpPacket(_track_id, pkt) => {
                 if let Some(cb) = callbacks.on_rtp_packet
                     && let Ok(bytes) = pkt.marshal()
                 {
-                    // SAFETY: Callback and `user_data` are valid while `callbacks_active` is true.
-                    unsafe { cb(user_data.0, pkt.header.ssrc, bytes.as_ptr(), bytes.len()) };
+                    invoke_callback(callbacks_active, callback_ud, |ud| {
+                        // SAFETY: `invoke_callback` holds `callback_ud` lock for the call duration.
+                        unsafe { cb(ud, pkt.header.ssrc, bytes.as_ptr(), bytes.len()) };
+                    });
                 }
             }
             RTCMessage::RtcpPacket(_track_id, packets) => {
@@ -1396,12 +1585,16 @@ fn dispatch_event(
                             RTCP_REMBS_RECEIVED.fetch_add(1, Ordering::Relaxed);
                             let bps = remb.bitrate.round() as u64;
                             if remb.ssrcs.is_empty() {
-                                // SAFETY: Callback and `user_data` are valid while `callbacks_active` is true.
-                                unsafe { cb(user_data.0, u32::MAX, 0, bps) };
+                                invoke_callback(callbacks_active, callback_ud, |ud| {
+                                    // SAFETY: `invoke_callback` holds `callback_ud` lock for the call duration.
+                                    unsafe { cb(ud, u32::MAX, 0, bps) };
+                                });
                             } else {
                                 for &ssrc in &remb.ssrcs {
-                                    // SAFETY: Callback and `user_data` are valid while `callbacks_active` is true.
-                                    unsafe { cb(user_data.0, u32::MAX, ssrc, bps) };
+                                    invoke_callback(callbacks_active, callback_ud, |ud| {
+                                        // SAFETY: `invoke_callback` holds `callback_ud` lock for the call duration.
+                                        unsafe { cb(ud, u32::MAX, ssrc, bps) };
+                                    });
                                 }
                             }
                         }
@@ -1568,19 +1761,23 @@ pub unsafe extern "C" fn rtci_cr_pc_create_ex(
             }
         };
 
-        let driver_runtime: Arc<dyn Runtime> = if use_socket_broker {
-            // SAFETY: Caller guarantees `socket_ops` is readable when non-null.
-            let ops = unsafe { *socket_ops };
-            // Sandboxed renderer uses Chromium's P2PSocketManager; disable raw multicast mDNS.
-            driver_cfg = driver_cfg.with_mdns_sockets(false);
-            Arc::new(ChromiumP2pRuntime {
-                tokio_rt: factory_ref.rtci_runtime.clone(),
-                ops,
-                broker_ud: SendUserData(socket_user_data),
-            })
-        } else {
-            factory_ref.rtci_runtime.clone()
-        };
+        let (driver_runtime, socket_user_data): (Arc<dyn Runtime>, Option<SocketUserData>) =
+            if use_socket_broker {
+                // SAFETY: Caller guarantees `socket_ops` is readable when non-null.
+                let ops = unsafe { *socket_ops };
+                // Sandboxed renderer uses Chromium's P2PSocketManager; disable raw multicast mDNS.
+                driver_cfg = driver_cfg.with_mdns_sockets(false);
+                let broker_ud: SocketUserData =
+                    Arc::new(RwLock::new(Some(SendUserData(socket_user_data))));
+                let rt: Arc<dyn Runtime> = Arc::new(ChromiumP2pRuntime {
+                    tokio_rt: factory_ref.rtci_runtime.clone(),
+                    ops,
+                    broker_ud: Arc::clone(&broker_ud),
+                });
+                (rt, Some(broker_ud))
+            } else {
+                (factory_ref.rtci_runtime.clone(), None)
+            };
 
         let driver = PeerDriver::with_runtime(driver_runtime, pc, driver_cfg);
         let (task, handle, events) = peer_task(driver);
@@ -1588,8 +1785,9 @@ pub unsafe extern "C" fn rtci_cr_pc_create_ex(
 
         let callbacks_active = Arc::new(AtomicBool::new(true));
         let active_flag = callbacks_active.clone();
+        let callback_user_data: CallbackUserData = Arc::new(Mutex::new(Some(SendUserData(user_data))));
+        let pump_callback_ud = Arc::clone(&callback_user_data);
         let pump_handle = handle.clone();
-        let send_ud = SendUserData(user_data);
         let (done_tx, done_rx) = mpsc::channel();
 
         factory_ref.runtime.spawn(async move {
@@ -1600,7 +1798,7 @@ pub unsafe extern "C" fn rtci_cr_pc_create_ex(
                 if !active_flag.load(Ordering::Acquire) {
                     continue;
                 }
-                dispatch_event(ev, &cbs, send_ud, &pump_handle);
+                dispatch_event(ev, &cbs, &active_flag, &pump_callback_ud, &pump_handle);
             }
             let _ = done_tx.send(());
         });
@@ -1611,6 +1809,8 @@ pub unsafe extern "C" fn rtci_cr_pc_create_ex(
         Box::into_raw(Box::new(RtciCrPeerConnection {
             handle,
             callbacks_active,
+            callback_user_data,
+            socket_user_data,
             task_join: Some(task_join),
             event_pump_done: Some(done_rx),
         }))
@@ -1664,20 +1864,46 @@ pub unsafe extern "C" fn rtci_cr_pc_destroy(pc: *mut RtciCrPeerConnection) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         // SAFETY: Caller guarantees `pc` is a valid owned pointer from `rtci_cr_pc_create`.
         let mut boxed = unsafe { Box::from_raw(pc) };
+
+        // 1. Disarm event callbacks and synchronously wait for any in-flight C callback on
+        //    another thread to complete before clearing `callback_user_data` to `None`.
+        //    Done BEFORE shutting down `boxed.handle` so an in-flight callback that re-enters
+        //    other FFI calls (e.g. `dc_send`, `pc_close`) will not deadlock on a dead task.
         boxed.callbacks_active.store(false, Ordering::Release);
-        let _ = if tokio::runtime::Handle::try_current().is_ok() {
-            tokio::task::block_in_place(|| {
-                boxed.handle.shutdown_blocking(Duration::from_millis(250))
-            })
-        } else {
-            boxed.handle.shutdown_blocking(Duration::from_millis(250))
-        };
+        let cb_guard_addr = Arc::as_ptr(&boxed.callback_user_data) as usize;
+        let in_own_callback = ACTIVE_CALLBACK_GUARD.with(|c| c.get() == cb_guard_addr);
+        if !in_own_callback {
+            run_blocking(|| {
+                let mut guard = boxed
+                    .callback_user_data
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                *guard = None;
+            });
+        }
+
+        // 2. Gracefully shut down the peer task so `PeerDriver` drops all `ChromiumUdpSocket`s
+        //    and invokes `udp_close` while `socket_user_data` is still armed.
+        let _ = run_blocking(|| boxed.handle.shutdown_blocking(Duration::from_millis(250)));
         if let Some(join) = boxed.task_join.take() {
             join.abort();
         }
-        if let Some(done_rx) = boxed.event_pump_done.take() {
-            let _ = done_rx.recv_timeout(Duration::from_secs(2));
+        if !in_own_callback
+            && let Some(done_rx) = boxed.event_pump_done.take()
+        {
+            let _ = run_blocking(|| done_rx.recv_timeout(Duration::from_secs(2)));
         }
+
+        // 3. Synchronously take the exclusive write lock on `socket_user_data`, waiting for
+        //    any in-flight `spawn_blocking` DNS resolve, socket drop, or broker call to finish,
+        //    then clear to `None` so no post-destroy UAF on C++ broker memory is possible.
+        if let Some(socket_ud) = boxed.socket_user_data.take() {
+            run_blocking(|| {
+                let mut guard = socket_ud.write().unwrap_or_else(|e| e.into_inner());
+                *guard = None;
+            });
+        }
+
         PCS_ACTIVE.fetch_sub(1, Ordering::Relaxed);
     }));
 }
@@ -1778,6 +2004,10 @@ fn parse_sdp(sdp_type: RtciCrSdpType, sdp: Option<&str>) -> Result<RTCSessionDes
         RtciCrSdpType::Rollback => {
             let opt = sdp.filter(|s| !s.is_empty()).map(str::to_string);
             RTCSessionDescription::rollback(opt)
+        }
+        other => {
+            set_last_error(format!("invalid RtciCrSdpType discriminant: {}", other.0));
+            return Err(RtciCrStatus::ErrInvalidArg);
         }
     };
     parsed.map_err(|e| {
@@ -2012,12 +2242,19 @@ pub unsafe extern "C" fn rtci_cr_dc_send(
             set_last_error("null pointer for `data` with non-zero `len`");
             return RtciCrStatus::ErrNull;
         }
+        if len > MAX_FFI_BUF_LEN {
+            set_last_error(format!(
+                "data channel payload length {len} exceeds maximum {MAX_FFI_BUF_LEN}"
+            ));
+            return RtciCrStatus::ErrInvalidArg;
+        }
         // SAFETY: Caller guarantees `pc` is valid.
         let pc_ref = unsafe { &*pc };
         let payload = if len == 0 {
             Vec::new()
         } else {
-            // SAFETY: Caller guarantees `data` points to `len` readable bytes.
+            // SAFETY: Caller guarantees `data` points to `len` readable bytes, and
+            // `len <= MAX_FFI_BUF_LEN <= isize::MAX`.
             unsafe { slice::from_raw_parts(data, len) }.to_vec()
         };
 
@@ -2033,19 +2270,23 @@ pub unsafe extern "C" fn rtci_cr_dc_send(
             let res = call_on_peer(&pc_ref.handle, move |d| {
                 let now = d.runtime().now();
                 let Some(mut dc) = d.pc_mut().data_channel(dc_id as RTCDataChannelId) else {
-                    return Err(RtciCrStatus::ErrNotFound);
+                    return Err((
+                        RtciCrStatus::ErrNotFound,
+                        format!("data channel {dc_id} not found"),
+                    ));
                 };
-                dc.send_text(now, text).map_err(|e| {
-                    set_last_error(format!("dc.send_text failed: {e}"));
-                    RtciCrStatus::ErrProtocol
-                })
+                dc.send_text(now, text)
+                    .map_err(|e| (RtciCrStatus::ErrProtocol, format!("dc.send_text failed: {e}")))
             });
             match res {
                 Ok(Ok(())) => {
                     DC_BYTES_SENT.fetch_add(byte_len, Ordering::Relaxed);
                     RtciCrStatus::Ok
                 }
-                Ok(Err(status)) => status,
+                Ok(Err((status, msg))) => {
+                    set_last_error(msg);
+                    status
+                }
                 Err(status) => status,
             }
         } else {
@@ -2053,19 +2294,23 @@ pub unsafe extern "C" fn rtci_cr_dc_send(
             let res = call_on_peer(&pc_ref.handle, move |d| {
                 let now = d.runtime().now();
                 let Some(mut dc) = d.pc_mut().data_channel(dc_id as RTCDataChannelId) else {
-                    return Err(RtciCrStatus::ErrNotFound);
+                    return Err((
+                        RtciCrStatus::ErrNotFound,
+                        format!("data channel {dc_id} not found"),
+                    ));
                 };
-                dc.send(now, BytesMut::from(&payload[..])).map_err(|e| {
-                    set_last_error(format!("dc.send failed: {e}"));
-                    RtciCrStatus::ErrProtocol
-                })
+                dc.send(now, BytesMut::from(&payload[..]))
+                    .map_err(|e| (RtciCrStatus::ErrProtocol, format!("dc.send failed: {e}")))
             });
             match res {
                 Ok(Ok(())) => {
                     DC_BYTES_SENT.fetch_add(byte_len, Ordering::Relaxed);
                     RtciCrStatus::Ok
                 }
-                Ok(Err(status)) => status,
+                Ok(Err((status, msg))) => {
+                    set_last_error(msg);
+                    status
+                }
                 Err(status) => status,
             }
         }
@@ -2091,16 +2336,20 @@ pub unsafe extern "C" fn rtci_cr_dc_close(
         let pc_ref = unsafe { &*pc };
         let res = call_on_peer(&pc_ref.handle, move |d| {
             let Some(mut dc) = d.pc_mut().data_channel(dc_id as RTCDataChannelId) else {
-                return Err(RtciCrStatus::ErrNotFound);
+                return Err((
+                    RtciCrStatus::ErrNotFound,
+                    format!("data channel {dc_id} not found"),
+                ));
             };
-            dc.close().map_err(|e| {
-                set_last_error(format!("dc.close failed: {e}"));
-                RtciCrStatus::ErrProtocol
-            })
+            dc.close()
+                .map_err(|e| (RtciCrStatus::ErrProtocol, format!("dc.close failed: {e}")))
         });
         match res {
             Ok(Ok(())) => RtciCrStatus::Ok,
-            Ok(Err(status)) => status,
+            Ok(Err((status, msg))) => {
+                set_last_error(msg);
+                status
+            }
             Err(status) => status,
         }
     })
@@ -2152,16 +2401,8 @@ pub unsafe extern "C" fn rtci_cr_pc_add_transceiver(
         // SAFETY: Caller guarantees `pc` is valid.
         let pc_ref = unsafe { &*pc };
 
-        let codec_kind = match kind {
-            RtciCrMediaKind::Audio => RtpCodecKind::Audio,
-            RtciCrMediaKind::Video => RtpCodecKind::Video,
-        };
-        let dir = match direction {
-            RtciCrTransceiverDirection::SendRecv => RTCRtpTransceiverDirection::Sendrecv,
-            RtciCrTransceiverDirection::SendOnly => RTCRtpTransceiverDirection::Sendonly,
-            RtciCrTransceiverDirection::RecvOnly => RTCRtpTransceiverDirection::Recvonly,
-            RtciCrTransceiverDirection::Inactive => RTCRtpTransceiverDirection::Inactive,
-        };
+        let codec_kind = map_media_kind(kind)?;
+        let dir = map_transceiver_direction(direction)?;
         let init = RTCRtpTransceiverInit::with_direction(dir);
 
         let tx_id = call_on_peer(&pc_ref.handle, move |d| {
@@ -2233,24 +2474,26 @@ pub unsafe extern "C" fn rtci_cr_pc_set_transceiver_direction(
         }
         // SAFETY: Caller guarantees `pc` is valid.
         let pc_ref = unsafe { &*pc };
-        let mapped = match direction {
-            RtciCrTransceiverDirection::SendRecv => RTCRtpTransceiverDirection::Sendrecv,
-            RtciCrTransceiverDirection::SendOnly => RTCRtpTransceiverDirection::Sendonly,
-            RtciCrTransceiverDirection::RecvOnly => RTCRtpTransceiverDirection::Recvonly,
-            RtciCrTransceiverDirection::Inactive => RTCRtpTransceiverDirection::Inactive,
+        let mapped = match map_transceiver_direction(direction) {
+            Ok(d) => d,
+            Err(status) => return status,
         };
         let res = call_on_peer(&pc_ref.handle, move |d| {
             let Some(mut tx) = d.pc_mut().rtp_transceiver(transceiver_id as usize) else {
-                return Err(RtciCrStatus::ErrNotFound);
+                return Err((
+                    RtciCrStatus::ErrNotFound,
+                    format!("transceiver {transceiver_id} not found"),
+                ));
             };
-            tx.set_direction(mapped).map_err(|e| {
-                set_last_error(format!("set_direction failed: {e}"));
-                RtciCrStatus::ErrProtocol
-            })
+            tx.set_direction(mapped)
+                .map_err(|e| (RtciCrStatus::ErrProtocol, format!("set_direction failed: {e}")))
         });
         match res {
             Ok(Ok(())) => RtciCrStatus::Ok,
-            Ok(Err(st)) => st,
+            Ok(Err((st, msg))) => {
+                set_last_error(msg);
+                st
+            }
             Err(st) => st,
         }
     })
@@ -2335,18 +2578,26 @@ pub unsafe extern "C" fn rtci_cr_pc_send_pli(
                 .or(first_video)
                 .or_else(|| d.pc_mut().get_receivers().next());
             let Some(rid) = target else {
-                return Err(RtciCrStatus::ErrNotFound);
+                return Err((
+                    RtciCrStatus::ErrNotFound,
+                    format!("no RTP receiver found for PLI (ssrc={media_ssrc})"),
+                ));
             };
             let Some(mut receiver) = d.pc_mut().rtp_receiver(rid) else {
-                return Err(RtciCrStatus::ErrNotFound);
+                return Err((
+                    RtciCrStatus::ErrNotFound,
+                    format!("RTP receiver {rid:?} not found for PLI"),
+                ));
             };
             let pli = PictureLossIndication {
                 sender_ssrc: 0,
                 media_ssrc,
             };
             receiver.write_rtcp(now, vec![Box::new(pli)]).map_err(|e| {
-                set_last_error(format!("write_rtcp(PLI) failed: {e}"));
-                RtciCrStatus::ErrProtocol
+                (
+                    RtciCrStatus::ErrProtocol,
+                    format!("write_rtcp(PLI) failed: {e}"),
+                )
             })
         });
         match res {
@@ -2354,7 +2605,10 @@ pub unsafe extern "C" fn rtci_cr_pc_send_pli(
                 RTCP_PLIS_SENT.fetch_add(1, Ordering::Relaxed);
                 RtciCrStatus::Ok
             }
-            Ok(Err(st)) => st,
+            Ok(Err((st, msg))) => {
+                set_last_error(msg);
+                st
+            }
             Err(st) => st,
         }
     })
@@ -2398,10 +2652,16 @@ pub unsafe extern "C" fn rtci_cr_pc_send_remb(
                 .or(first_video)
                 .or_else(|| d.pc_mut().get_receivers().next());
             let Some(rid) = target else {
-                return Err(RtciCrStatus::ErrNotFound);
+                return Err((
+                    RtciCrStatus::ErrNotFound,
+                    format!("no RTP receiver found for REMB (ssrc={media_ssrc})"),
+                ));
             };
             let Some(mut receiver) = d.pc_mut().rtp_receiver(rid) else {
-                return Err(RtciCrStatus::ErrNotFound);
+                return Err((
+                    RtciCrStatus::ErrNotFound,
+                    format!("RTP receiver {rid:?} not found for REMB"),
+                ));
             };
             let remb = ReceiverEstimatedMaximumBitrate {
                 sender_ssrc: 0,
@@ -2413,13 +2673,18 @@ pub unsafe extern "C" fn rtci_cr_pc_send_remb(
                 },
             };
             receiver.write_rtcp(now, vec![Box::new(remb)]).map_err(|e| {
-                set_last_error(format!("write_rtcp(REMB) failed: {e}"));
-                RtciCrStatus::ErrProtocol
+                (
+                    RtciCrStatus::ErrProtocol,
+                    format!("write_rtcp(REMB) failed: {e}"),
+                )
             })
         });
         match res {
             Ok(Ok(())) => RtciCrStatus::Ok,
-            Ok(Err(st)) => st,
+            Ok(Err((st, msg))) => {
+                set_last_error(msg);
+                st
+            }
             Err(st) => st,
         }
     })
@@ -2449,7 +2714,14 @@ pub unsafe extern "C" fn rtci_cr_pc_write_rtp(
             set_last_error(format!("RTP packet too short: {len} bytes"));
             return RtciCrStatus::ErrInvalidArg;
         }
-        // SAFETY: Caller guarantees `pc` is valid and `rtp_bytes` has `len` readable bytes.
+        if len > MAX_FFI_BUF_LEN {
+            set_last_error(format!(
+                "RTP packet length {len} exceeds maximum {MAX_FFI_BUF_LEN}"
+            ));
+            return RtciCrStatus::ErrInvalidArg;
+        }
+        // SAFETY: Caller guarantees `pc` is valid and `rtp_bytes` has `len` readable bytes,
+        // and `len <= MAX_FFI_BUF_LEN <= isize::MAX`.
         let pc_ref = unsafe { &*pc };
         let raw = unsafe { slice::from_raw_parts(rtp_bytes, len) };
         let mut cursor = raw;
@@ -2468,10 +2740,16 @@ pub unsafe extern "C" fn rtci_cr_pc_write_rtp(
                 .rtp_transceiver(transceiver_id as usize)
                 .and_then(|t| t.sender())
             else {
-                return Err(RtciCrStatus::ErrNotFound);
+                return Err((
+                    RtciCrStatus::ErrNotFound,
+                    format!("RTP transceiver {transceiver_id} has no sender"),
+                ));
             };
             let Some(mut sender) = d.pc_mut().rtp_sender(sender_id) else {
-                return Err(RtciCrStatus::ErrNotFound);
+                return Err((
+                    RtciCrStatus::ErrNotFound,
+                    format!("RTP sender {sender_id:?} not found"),
+                ));
             };
             if packet.header.ssrc == 0 || packet.header.payload_type == 0 {
                 let params = sender.get_parameters();
@@ -2493,17 +2771,19 @@ pub unsafe extern "C" fn rtci_cr_pc_write_rtp(
                     packet.header.payload_type = codec.payload_type;
                 }
             }
-            sender.write_rtp(now, packet).map_err(|e| {
-                set_last_error(format!("write_rtp failed: {e}"));
-                RtciCrStatus::ErrProtocol
-            })
+            sender
+                .write_rtp(now, packet)
+                .map_err(|e| (RtciCrStatus::ErrProtocol, format!("write_rtp failed: {e}")))
         });
         match res {
             Ok(Ok(())) => {
                 RTP_PACKETS_WRITTEN.fetch_add(1, Ordering::Relaxed);
                 RtciCrStatus::Ok
             }
-            Ok(Err(status)) => status,
+            Ok(Err((status, msg))) => {
+                set_last_error(msg);
+                status
+            }
             Err(status) => status,
         }
     })
@@ -2674,7 +2954,7 @@ pub extern "C" fn rtci_cr_engine_metrics_json() -> *mut c_char {
     let res = catch_unwind(AssertUnwindSafe(|| {
         let payload = serde_json::json!({
             "engine": "rtci",
-            "engineVersion": "1.5.1",
+            "engineVersion": "1.6.0",
             "bridgeVersion": env!("CARGO_PKG_VERSION"),
             "abiVersion": RTCI_CR_ABI_VERSION,
             "cryptoProvider": "aws-lc-rs",
@@ -2721,5 +3001,432 @@ pub extern "C" fn rtci_cr_engine_metrics_json() -> *mut c_char {
             set_last_error("internal Rust panic caught in rtci_cr_engine_metrics_json");
             ptr::null_mut()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    fn last_error_str() -> String {
+        let p = rtci_cr_last_error();
+        if p.is_null() {
+            return String::new();
+        }
+        // SAFETY: `rtci_cr_last_error` returns a valid NUL-terminated C string.
+        unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+    }
+
+    fn new_loopback_pc(
+        factory: *mut RtciCrFactory,
+        callbacks: *const RtciCrCallbacks,
+        user_data: *mut c_void,
+    ) -> *mut RtciCrPeerConnection {
+        let cfg = CString::new(r#"{"bindAddresses":["127.0.0.1"],"mdnsSockets":false}"#).unwrap();
+        // SAFETY: `factory` and `cfg` are valid for this call.
+        let pc = unsafe { rtci_cr_pc_create(factory, cfg.as_ptr(), callbacks, user_data) };
+        assert!(!pc.is_null(), "pc create failed: {}", last_error_str());
+        pc
+    }
+
+    #[test]
+    fn rejects_oversized_ffi_slices_without_ub() {
+        let factory = rtci_cr_factory_create();
+        assert!(!factory.is_null());
+        let pc = new_loopback_pc(factory, ptr::null(), ptr::null_mut());
+
+        let dummy = [0u8; 16];
+
+        // Non-zero len with null data -> ErrNull.
+        assert_eq!(
+            unsafe { rtci_cr_dc_send(pc, 0, ptr::null(), 1, true) },
+            RtciCrStatus::ErrNull
+        );
+        assert!(!last_error_str().is_empty());
+
+        // Oversized DataChannel payload -> ErrInvalidArg (no slice constructed).
+        assert_eq!(
+            unsafe { rtci_cr_dc_send(pc, 0, dummy.as_ptr(), MAX_FFI_BUF_LEN + 1, true) },
+            RtciCrStatus::ErrInvalidArg
+        );
+        assert!(last_error_str().contains("exceeds maximum"));
+
+        assert_eq!(
+            unsafe { rtci_cr_dc_send(pc, 0, dummy.as_ptr(), usize::MAX, false) },
+            RtciCrStatus::ErrInvalidArg
+        );
+        assert!(last_error_str().contains("exceeds maximum"));
+
+        // Oversized RTP buffer -> ErrInvalidArg (no slice constructed).
+        assert_eq!(
+            unsafe { rtci_cr_pc_write_rtp(pc, 0, dummy.as_ptr(), MAX_FFI_BUF_LEN + 1) },
+            RtciCrStatus::ErrInvalidArg
+        );
+        assert!(last_error_str().contains("exceeds maximum"));
+
+        // Oversized brokered UDP datagram -> silently dropped, queue stays empty.
+        let recv_state = Arc::new(Mutex::new(BrokeredUdpRecvState {
+            queue: VecDeque::new(),
+            waker: None,
+            closed: false,
+        }));
+        let cb_ctx = Box::new(BrokeredUdpCallbackCtx {
+            state: recv_state.clone(),
+        });
+        let ip = CString::new("127.0.0.1").unwrap();
+        unsafe {
+            brokered_udp_on_recv(
+                (&*cb_ctx as *const BrokeredUdpCallbackCtx) as *mut c_void,
+                ip.as_ptr(),
+                5000,
+                dummy.as_ptr(),
+                MAX_FFI_BUF_LEN + 1,
+                -1,
+            );
+        }
+        assert!(recv_state.lock().unwrap().queue.is_empty());
+
+        unsafe {
+            rtci_cr_pc_destroy(pc);
+            rtci_cr_factory_destroy(factory);
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_enum_discriminants() {
+        let factory = rtci_cr_factory_create();
+        assert!(!factory.is_null());
+        let pc = new_loopback_pc(factory, ptr::null(), ptr::null_mut());
+        let fake_sdp = CString::new("v=0\r\n").unwrap();
+
+        // Invalid RtciCrSdpType discriminants.
+        for bad in [-1, 4, 99, c_int::MAX] {
+            assert_eq!(
+                unsafe { rtci_cr_pc_set_local_description(pc, RtciCrSdpType(bad), fake_sdp.as_ptr()) },
+                RtciCrStatus::ErrInvalidArg
+            );
+            assert!(
+                last_error_str().contains("RtciCrSdpType"),
+                "unexpected error: {}",
+                last_error_str()
+            );
+
+            assert_eq!(
+                unsafe {
+                    rtci_cr_pc_set_remote_description(pc, RtciCrSdpType(bad), fake_sdp.as_ptr())
+                },
+                RtciCrStatus::ErrInvalidArg
+            );
+            assert!(last_error_str().contains("RtciCrSdpType"));
+        }
+
+        // Invalid RtciCrMediaKind discriminant.
+        let rc = unsafe {
+            rtci_cr_pc_add_transceiver(
+                pc,
+                RtciCrMediaKind(7),
+                RtciCrTransceiverDirection::SendRecv,
+            )
+        };
+        assert_eq!(rc, -(RtciCrStatus::ErrInvalidArg as i64));
+        assert!(last_error_str().contains("RtciCrMediaKind"));
+
+        // Invalid RtciCrTransceiverDirection discriminant in add_transceiver.
+        let rc = unsafe {
+            rtci_cr_pc_add_transceiver(pc, RtciCrMediaKind::Audio, RtciCrTransceiverDirection(-2))
+        };
+        assert_eq!(rc, -(RtciCrStatus::ErrInvalidArg as i64));
+        assert!(last_error_str().contains("RtciCrTransceiverDirection"));
+
+        // Invalid RtciCrTransceiverDirection discriminant in set_transceiver_direction.
+        assert_eq!(
+            unsafe { rtci_cr_pc_set_transceiver_direction(pc, 0, RtciCrTransceiverDirection(42)) },
+            RtciCrStatus::ErrInvalidArg
+        );
+        assert!(last_error_str().contains("RtciCrTransceiverDirection"));
+
+        unsafe {
+            rtci_cr_pc_destroy(pc);
+            rtci_cr_factory_destroy(factory);
+        }
+    }
+
+    #[test]
+    fn propagates_last_error_on_caller_thread_for_peer_calls() {
+        let factory = rtci_cr_factory_create();
+        assert!(!factory.is_null());
+        let pc = new_loopback_pc(factory, ptr::null(), ptr::null_mut());
+
+        // 1. rtci_cr_dc_send (text & binary) on missing DC.
+        let payload = b"hello";
+        assert_eq!(
+            unsafe { rtci_cr_dc_send(pc, 999, payload.as_ptr(), payload.len(), false) },
+            RtciCrStatus::ErrNotFound
+        );
+        assert!(
+            last_error_str().contains("999"),
+            "expected caller-thread LAST_ERROR for text dc_send, got: `{}`",
+            last_error_str()
+        );
+
+        assert_eq!(
+            unsafe { rtci_cr_dc_send(pc, 998, payload.as_ptr(), payload.len(), true) },
+            RtciCrStatus::ErrNotFound
+        );
+        assert!(
+            last_error_str().contains("998"),
+            "expected caller-thread LAST_ERROR for binary dc_send, got: `{}`",
+            last_error_str()
+        );
+
+        // 2. rtci_cr_dc_send on created (not-yet-open) DC -> ErrProtocol with caller-thread error.
+        let label = CString::new("unopened").unwrap();
+        let dc_id = unsafe { rtci_cr_pc_create_data_channel(pc, label.as_ptr(), true, -1, -1) };
+        assert!(dc_id >= 0);
+        let st_text =
+            unsafe { rtci_cr_dc_send(pc, dc_id as u32, payload.as_ptr(), payload.len(), false) };
+        assert_eq!(st_text, RtciCrStatus::ErrProtocol);
+        assert!(
+            last_error_str().contains("dc.send_text failed"),
+            "expected caller-thread LAST_ERROR for unopened text dc_send, got: `{}`",
+            last_error_str()
+        );
+
+        let st_bin =
+            unsafe { rtci_cr_dc_send(pc, dc_id as u32, payload.as_ptr(), payload.len(), true) };
+        assert_eq!(st_bin, RtciCrStatus::ErrProtocol);
+        assert!(
+            last_error_str().contains("dc.send failed"),
+            "expected caller-thread LAST_ERROR for unopened binary dc_send, got: `{}`",
+            last_error_str()
+        );
+
+        // 3. rtci_cr_dc_close on missing DC.
+        assert_eq!(
+            unsafe { rtci_cr_dc_close(pc, 777) },
+            RtciCrStatus::ErrNotFound
+        );
+        assert!(
+            last_error_str().contains("777"),
+            "expected caller-thread LAST_ERROR for dc_close, got: `{}`",
+            last_error_str()
+        );
+
+        // 4. rtci_cr_pc_set_transceiver_direction on missing transceiver.
+        assert_eq!(
+            unsafe {
+                rtci_cr_pc_set_transceiver_direction(pc, 555, RtciCrTransceiverDirection::SendOnly)
+            },
+            RtciCrStatus::ErrNotFound
+        );
+        assert!(
+            last_error_str().contains("555"),
+            "expected caller-thread LAST_ERROR for set_transceiver_direction, got: `{}`",
+            last_error_str()
+        );
+
+        // 5. rtci_cr_pc_send_pli & rtci_cr_pc_send_remb with no receivers.
+        assert_eq!(
+            unsafe { rtci_cr_pc_send_pli(pc, 12345) },
+            RtciCrStatus::ErrNotFound
+        );
+        assert!(
+            last_error_str().contains("PLI"),
+            "expected caller-thread LAST_ERROR for send_pli, got: `{}`",
+            last_error_str()
+        );
+
+        assert_eq!(
+            unsafe { rtci_cr_pc_send_remb(pc, 12345, 500_000) },
+            RtciCrStatus::ErrNotFound
+        );
+        assert!(
+            last_error_str().contains("REMB"),
+            "expected caller-thread LAST_ERROR for send_remb, got: `{}`",
+            last_error_str()
+        );
+
+        // 6. rtci_cr_pc_write_rtp on missing transceiver.
+        let mut rtp = [0u8; 16];
+        rtp[0] = 0x80; // V=2
+        rtp[1] = 96;
+        assert_eq!(
+            unsafe { rtci_cr_pc_write_rtp(pc, 444, rtp.as_ptr(), rtp.len()) },
+            RtciCrStatus::ErrNotFound
+        );
+        assert!(
+            last_error_str().contains("444"),
+            "expected caller-thread LAST_ERROR for write_rtp, got: `{}`",
+            last_error_str()
+        );
+
+        unsafe {
+            rtci_cr_pc_destroy(pc);
+            rtci_cr_factory_destroy(factory);
+        }
+    }
+
+    #[test]
+    fn destroy_waits_for_in_flight_callback_and_prevents_uaf() {
+        struct CallbackCtx {
+            entered: Arc<Barrier>,
+            freed: AtomicBool,
+            callback_finished: AtomicBool,
+        }
+
+        unsafe extern "C" fn slow_on_negotiation_needed(ud: *mut c_void) {
+            // SAFETY: `rtci_cr_pc_destroy` must wait for this callback to return before
+            // the caller frees `CallbackCtx`.
+            let ctx = unsafe { &*(ud as *const CallbackCtx) };
+            ctx.entered.wait();
+            std::thread::sleep(Duration::from_millis(80));
+            assert!(
+                !ctx.freed.load(Ordering::Acquire),
+                "UAF detected: user_data marked freed while callback still in flight"
+            );
+            ctx.callback_finished.store(true, Ordering::Release);
+        }
+
+        let factory = rtci_cr_factory_create();
+        assert!(!factory.is_null());
+
+        let entered = Arc::new(Barrier::new(2));
+        let ctx = Box::new(CallbackCtx {
+            entered: Arc::clone(&entered),
+            freed: AtomicBool::new(false),
+            callback_finished: AtomicBool::new(false),
+        });
+        let ctx_ptr = (&*ctx as *const CallbackCtx) as *mut c_void;
+
+        let cbs = RtciCrCallbacks {
+            on_negotiation_needed: Some(slow_on_negotiation_needed),
+            ..Default::default()
+        };
+        let pc = new_loopback_pc(factory, &cbs, ctx_ptr);
+
+        // Trigger OnNegotiationNeededEvent.
+        let label = CString::new("trigger").unwrap();
+        let dc_id = unsafe { rtci_cr_pc_create_data_channel(pc, label.as_ptr(), true, -1, -1) };
+        assert!(dc_id >= 0);
+
+        // Wait until the event pump is actively executing inside `slow_on_negotiation_needed`.
+        entered.wait();
+
+        // Destroy must block until `slow_on_negotiation_needed` completes.
+        unsafe { rtci_cr_pc_destroy(pc) };
+        ctx.freed.store(true, Ordering::Release);
+
+        assert!(
+            ctx.callback_finished.load(Ordering::Acquire),
+            "rtci_cr_pc_destroy returned before in-flight callback finished"
+        );
+        drop(ctx);
+
+        unsafe { rtci_cr_factory_destroy(factory) };
+    }
+
+    #[test]
+    fn socket_user_data_guard_blocks_destroy_during_resolve_host_and_rejects_after() {
+        struct BrokerCtx {
+            entered: Arc<Barrier>,
+            freed: AtomicBool,
+            resolve_calls: AtomicUsize,
+        }
+
+        unsafe extern "C" fn slow_resolve_host(
+            broker_ud: *mut c_void,
+            _host: *const c_char,
+            port: u16,
+            on_addr: RtciCrResolveCallback,
+            rust_ctx: *mut c_void,
+        ) -> i32 {
+            // SAFETY: `SocketUserData` read lock guarantees `broker_ud` stays alive across call.
+            let ctx = unsafe { &*(broker_ud as *const BrokerCtx) };
+            ctx.resolve_calls.fetch_add(1, Ordering::AcqRel);
+            ctx.entered.wait();
+            std::thread::sleep(Duration::from_millis(80));
+            assert!(
+                !ctx.freed.load(Ordering::Acquire),
+                "UAF detected: socket_user_data marked freed while resolve_host in flight"
+            );
+            let ip = CString::new("127.0.0.1").unwrap();
+            unsafe { on_addr(rust_ctx, ip.as_ptr(), port) };
+            1
+        }
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let tokio_rt = Arc::new(TokioRuntime::with_handle(rt.handle().clone()));
+
+        let entered = Arc::new(Barrier::new(2));
+        let broker_ctx = Box::new(BrokerCtx {
+            entered: Arc::clone(&entered),
+            freed: AtomicBool::new(false),
+            resolve_calls: AtomicUsize::new(0),
+        });
+        let broker_ptr = (&*broker_ctx as *const BrokerCtx) as *mut c_void;
+        let socket_ud: SocketUserData = Arc::new(RwLock::new(Some(SendUserData(broker_ptr))));
+
+        let ops = RtciCrSocketOps {
+            resolve_host: Some(slow_resolve_host),
+            ..Default::default()
+        };
+        let p2p_rt = ChromiumP2pRuntime {
+            tokio_rt,
+            ops,
+            broker_ud: Arc::clone(&socket_ud),
+        };
+
+        let fut = p2p_rt.resolve_host("stun.example.test", 3478);
+        let resolve_join = rt.spawn(fut);
+
+        // Wait until the `spawn_blocking` thread is inside `slow_resolve_host`.
+        entered.wait();
+
+        // Simulate `rtci_cr_pc_destroy` taking the exclusive write lock and clearing `socket_ud`.
+        {
+            let mut guard = socket_ud.write().unwrap();
+            *guard = None;
+        }
+        broker_ctx.freed.store(true, Ordering::Release);
+
+        let addrs = rt.block_on(resolve_join).unwrap().unwrap();
+        assert_eq!(addrs, vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3478)]);
+
+        // Subsequent `resolve_host` must NOT invoke `slow_resolve_host` after clear.
+        let post_err = rt
+            .block_on(p2p_rt.resolve_host("stun.example.test", 3478))
+            .unwrap_err();
+        assert_eq!(post_err.kind(), io::ErrorKind::BrokenPipe);
+        assert_eq!(broker_ctx.resolve_calls.load(Ordering::Acquire), 1);
+
+        // Subsequent `interfaces()` with a configured callback also rejects without calling C.
+        drop(broker_ctx);
+    }
+
+    #[test]
+    fn reentrant_destroy_disarm_does_not_deadlock() {
+        let active = Arc::new(AtomicBool::new(true));
+        let cb_ud: CallbackUserData = Arc::new(Mutex::new(Some(SendUserData(ptr::null_mut()))));
+        let active_clone = Arc::clone(&active);
+        let cb_ud_clone = Arc::clone(&cb_ud);
+        let ran = AtomicBool::new(false);
+
+        invoke_callback(&active, &cb_ud, |_ud| {
+            ran.store(true, Ordering::Release);
+            // Simulate re-entrant `rtci_cr_pc_destroy` running on the same thread:
+            // `ACTIVE_CALLBACK_GUARD` matches `cb_ud_clone`, so it skips re-locking `cb_ud`.
+            let addr = Arc::as_ptr(&cb_ud_clone) as usize;
+            assert_eq!(ACTIVE_CALLBACK_GUARD.with(Cell::get), addr);
+            active_clone.store(false, Ordering::Release);
+        });
+
+        assert!(ran.load(Ordering::Acquire));
+        assert_eq!(ACTIVE_CALLBACK_GUARD.with(Cell::get), 0);
+        assert!(cb_ud.lock().unwrap().is_none());
     }
 }

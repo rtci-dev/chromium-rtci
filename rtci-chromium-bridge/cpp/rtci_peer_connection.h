@@ -7,9 +7,11 @@
 #ifndef THIRD_PARTY_RTCI_CPP_RTCI_PEER_CONNECTION_H_
 #define THIRD_PARTY_RTCI_CPP_RTCI_PEER_CONNECTION_H_
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -154,8 +156,13 @@ class RtciPeerConnection final {
                               const uint8_t* rtp_bytes,
                               size_t len);
 
-  RtciCrPeerConnection* pc_ = nullptr;
-  RtciPeerConnectionObserver* observer_ = nullptr;
+  RtciCrPeerConnection* raw_pc() const {
+    return pc_.load(std::memory_order_acquire);
+  }
+
+  std::mutex init_mutex_;
+  std::atomic<RtciCrPeerConnection*> pc_{nullptr};
+  RtciPeerConnectionObserver* const observer_ = nullptr;
 };
 
 }  // namespace rtci_chromium

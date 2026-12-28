@@ -72,13 +72,20 @@ std::unique_ptr<RtciPeerConnection> RtciPeerConnection::Create(
       new RtciPeerConnection(nullptr, observer));
   const RtciCrCallbacks callbacks = BuildCallbackTable();
   std::string config_owned(config_json);
-  RtciCrPeerConnection* raw = rtci_cr_pc_create(
-      factory.raw(), config_owned.empty() ? nullptr : config_owned.c_str(),
-      &callbacks, wrapper.get());
-  if (!raw) {
-    return nullptr;
+  {
+    // Hold `init_mutex_` across `rtci_cr_pc_create` and storing `pc_` so no
+    // event callback on a Tokio worker thread can observe `wrapper` before
+    // `pc_` is published. `rtci_cr_pc_create` never invokes callbacks
+    // synchronously on the calling thread.
+    std::lock_guard<std::mutex> lock(wrapper->init_mutex_);
+    RtciCrPeerConnection* raw = rtci_cr_pc_create(
+        factory.raw(), config_owned.empty() ? nullptr : config_owned.c_str(),
+        &callbacks, wrapper.get());
+    if (!raw) {
+      return nullptr;
+    }
+    wrapper->pc_.store(raw, std::memory_order_release);
   }
-  wrapper->pc_ = raw;
   return wrapper;
 }
 
@@ -87,17 +94,17 @@ RtciPeerConnection::RtciPeerConnection(RtciCrPeerConnection* pc,
     : pc_(pc), observer_(observer) {}
 
 RtciPeerConnection::~RtciPeerConnection() {
-  if (pc_) {
+  RtciCrPeerConnection* raw = pc_.exchange(nullptr, std::memory_order_acq_rel);
+  if (raw) {
     // Guarantees event pump shutdown before `this` is destroyed.
-    rtci_cr_pc_destroy(pc_);
-    pc_ = nullptr;
+    rtci_cr_pc_destroy(raw);
   }
 }
 
 std::optional<std::string> RtciPeerConnection::CreateOffer(bool ice_restart) {
   char* sdp_ptr = nullptr;
   size_t sdp_len = 0;
-  if (rtci_cr_pc_create_offer(pc_, ice_restart, &sdp_ptr, &sdp_len) !=
+  if (rtci_cr_pc_create_offer(raw_pc(), ice_restart, &sdp_ptr, &sdp_len) !=
       RTCI_CR_OK) {
     return std::nullopt;
   }
@@ -107,7 +114,7 @@ std::optional<std::string> RtciPeerConnection::CreateOffer(bool ice_restart) {
 std::optional<std::string> RtciPeerConnection::CreateAnswer() {
   char* sdp_ptr = nullptr;
   size_t sdp_len = 0;
-  if (rtci_cr_pc_create_answer(pc_, &sdp_ptr, &sdp_len) != RTCI_CR_OK) {
+  if (rtci_cr_pc_create_answer(raw_pc(), &sdp_ptr, &sdp_len) != RTCI_CR_OK) {
     return std::nullopt;
   }
   return TakeOwnedString(sdp_ptr, sdp_len);
@@ -117,14 +124,14 @@ RtciCrStatus RtciPeerConnection::SetLocalDescription(RtciCrSdpType type,
                                                      std::string_view sdp) {
   std::string owned(sdp);
   return rtci_cr_pc_set_local_description(
-      pc_, type, owned.empty() ? nullptr : owned.c_str());
+      raw_pc(), type, owned.empty() ? nullptr : owned.c_str());
 }
 
 RtciCrStatus RtciPeerConnection::SetRemoteDescription(RtciCrSdpType type,
                                                       std::string_view sdp) {
   std::string owned(sdp);
   return rtci_cr_pc_set_remote_description(
-      pc_, type, owned.empty() ? nullptr : owned.c_str());
+      raw_pc(), type, owned.empty() ? nullptr : owned.c_str());
 }
 
 RtciCrStatus RtciPeerConnection::AddIceCandidate(
@@ -134,7 +141,7 @@ RtciCrStatus RtciPeerConnection::AddIceCandidate(
   std::string cand_owned(candidate);
   std::string mid_owned = sdp_mid ? std::string(*sdp_mid) : std::string();
   return rtci_cr_pc_add_ice_candidate(
-      pc_, cand_owned.c_str(), sdp_mid ? mid_owned.c_str() : nullptr,
+      raw_pc(), cand_owned.c_str(), sdp_mid ? mid_owned.c_str() : nullptr,
       sdp_mline_index.value_or(-1));
 }
 
@@ -145,51 +152,51 @@ int64_t RtciPeerConnection::CreateDataChannel(
     std::optional<int32_t> max_packet_life_time) {
   std::string label_owned(label);
   return rtci_cr_pc_create_data_channel(
-      pc_, label_owned.c_str(), ordered, max_retransmits.value_or(-1),
+      raw_pc(), label_owned.c_str(), ordered, max_retransmits.value_or(-1),
       max_packet_life_time.value_or(-1));
 }
 
 RtciCrStatus RtciPeerConnection::SendDataChannelText(uint32_t dc_id,
                                                      std::string_view text) {
   return rtci_cr_dc_send(
-      pc_, dc_id, reinterpret_cast<const uint8_t*>(text.data()), text.size(),
-      /*is_binary=*/false);
+      raw_pc(), dc_id, reinterpret_cast<const uint8_t*>(text.data()),
+      text.size(), /*is_binary=*/false);
 }
 
 RtciCrStatus RtciPeerConnection::SendDataChannelBinary(
     uint32_t dc_id,
     std::span<const uint8_t> bytes) {
-  return rtci_cr_dc_send(pc_, dc_id, bytes.data(), bytes.size(),
+  return rtci_cr_dc_send(raw_pc(), dc_id, bytes.data(), bytes.size(),
                          /*is_binary=*/true);
 }
 
 RtciCrStatus RtciPeerConnection::CloseDataChannel(uint32_t dc_id) {
-  return rtci_cr_dc_close(pc_, dc_id);
+  return rtci_cr_dc_close(raw_pc(), dc_id);
 }
 
 int64_t RtciPeerConnection::AddTransceiver(
     RtciCrMediaKind kind,
     RtciCrTransceiverDirection direction) {
-  return rtci_cr_pc_add_transceiver(pc_, kind, direction);
+  return rtci_cr_pc_add_transceiver(raw_pc(), kind, direction);
 }
 
 RtciCrStatus RtciPeerConnection::WriteRtp(uint32_t transceiver_id,
                                           std::span<const uint8_t> rtp_bytes) {
-  return rtci_cr_pc_write_rtp(pc_, transceiver_id, rtp_bytes.data(),
+  return rtci_cr_pc_write_rtp(raw_pc(), transceiver_id, rtp_bytes.data(),
                               rtp_bytes.size());
 }
 
 std::optional<std::string> RtciPeerConnection::GetStatsJson() {
   char* json_ptr = nullptr;
   size_t json_len = 0;
-  if (rtci_cr_pc_get_stats_json(pc_, &json_ptr, &json_len) != RTCI_CR_OK) {
+  if (rtci_cr_pc_get_stats_json(raw_pc(), &json_ptr, &json_len) != RTCI_CR_OK) {
     return std::nullopt;
   }
   return TakeOwnedString(json_ptr, json_len);
 }
 
 RtciCrStatus RtciPeerConnection::Close() {
-  return rtci_cr_pc_close(pc_);
+  return rtci_cr_pc_close(raw_pc());
 }
 
 std::string RtciPeerConnection::LastError() {
@@ -222,7 +229,13 @@ void RtciPeerConnection::HandleIceCandidate(void* user_data,
                                             const char* sdp_mid,
                                             int32_t sdp_mline_index) {
   auto* self = static_cast<RtciPeerConnection*>(user_data);
-  if (!self || !self->observer_) {
+  if (!self) {
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lock(self->init_mutex_);
+  }
+  if (!self->observer_) {
     return;
   }
   self->observer_->OnIceCandidate(
@@ -235,7 +248,13 @@ void RtciPeerConnection::HandleIceCandidate(void* user_data,
 void RtciPeerConnection::HandleConnectionState(void* user_data,
                                                RtciCrConnectionState state) {
   auto* self = static_cast<RtciPeerConnection*>(user_data);
-  if (self && self->observer_) {
+  if (!self) {
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lock(self->init_mutex_);
+  }
+  if (self->observer_) {
     self->observer_->OnConnectionStateChange(state);
   }
 }
@@ -244,7 +263,13 @@ void RtciPeerConnection::HandleIceConnectionState(
     void* user_data,
     RtciCrIceConnectionState state) {
   auto* self = static_cast<RtciPeerConnection*>(user_data);
-  if (self && self->observer_) {
+  if (!self) {
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lock(self->init_mutex_);
+  }
+  if (self->observer_) {
     self->observer_->OnIceConnectionStateChange(state);
   }
 }
@@ -253,7 +278,13 @@ void RtciPeerConnection::HandleIceGatheringState(
     void* user_data,
     RtciCrIceGatheringState state) {
   auto* self = static_cast<RtciPeerConnection*>(user_data);
-  if (self && self->observer_) {
+  if (!self) {
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lock(self->init_mutex_);
+  }
+  if (self->observer_) {
     self->observer_->OnIceGatheringStateChange(state);
   }
 }
@@ -261,14 +292,26 @@ void RtciPeerConnection::HandleIceGatheringState(
 void RtciPeerConnection::HandleSignalingState(void* user_data,
                                               RtciCrSignalingState state) {
   auto* self = static_cast<RtciPeerConnection*>(user_data);
-  if (self && self->observer_) {
+  if (!self) {
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lock(self->init_mutex_);
+  }
+  if (self->observer_) {
     self->observer_->OnSignalingStateChange(state);
   }
 }
 
 void RtciPeerConnection::HandleNegotiationNeeded(void* user_data) {
   auto* self = static_cast<RtciPeerConnection*>(user_data);
-  if (self && self->observer_) {
+  if (!self) {
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lock(self->init_mutex_);
+  }
+  if (self->observer_) {
     self->observer_->OnNegotiationNeeded();
   }
 }
@@ -277,7 +320,13 @@ void RtciPeerConnection::HandleDataChannel(void* user_data,
                                            uint32_t dc_id,
                                            const char* label) {
   auto* self = static_cast<RtciPeerConnection*>(user_data);
-  if (self && self->observer_) {
+  if (!self) {
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lock(self->init_mutex_);
+  }
+  if (self->observer_) {
     self->observer_->OnDataChannel(
         dc_id, label ? std::string(label) : std::string());
   }
@@ -286,7 +335,13 @@ void RtciPeerConnection::HandleDataChannel(void* user_data,
 void RtciPeerConnection::HandleDataChannelOpen(void* user_data,
                                                uint32_t dc_id) {
   auto* self = static_cast<RtciPeerConnection*>(user_data);
-  if (self && self->observer_) {
+  if (!self) {
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lock(self->init_mutex_);
+  }
+  if (self->observer_) {
     self->observer_->OnDataChannelOpen(dc_id);
   }
 }
@@ -294,7 +349,13 @@ void RtciPeerConnection::HandleDataChannelOpen(void* user_data,
 void RtciPeerConnection::HandleDataChannelClose(void* user_data,
                                                 uint32_t dc_id) {
   auto* self = static_cast<RtciPeerConnection*>(user_data);
-  if (self && self->observer_) {
+  if (!self) {
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lock(self->init_mutex_);
+  }
+  if (self->observer_) {
     self->observer_->OnDataChannelClose(dc_id);
   }
 }
@@ -305,7 +366,13 @@ void RtciPeerConnection::HandleDataChannelMessage(void* user_data,
                                                   size_t len,
                                                   bool is_binary) {
   auto* self = static_cast<RtciPeerConnection*>(user_data);
-  if (!self || !self->observer_) {
+  if (!self) {
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lock(self->init_mutex_);
+  }
+  if (!self->observer_) {
     return;
   }
   std::vector<uint8_t> copy;
@@ -320,7 +387,13 @@ void RtciPeerConnection::HandleRtpPacket(void* user_data,
                                          const uint8_t* rtp_bytes,
                                          size_t len) {
   auto* self = static_cast<RtciPeerConnection*>(user_data);
-  if (!self || !self->observer_) {
+  if (!self) {
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lock(self->init_mutex_);
+  }
+  if (!self->observer_) {
     return;
   }
   std::vector<uint8_t> copy;
