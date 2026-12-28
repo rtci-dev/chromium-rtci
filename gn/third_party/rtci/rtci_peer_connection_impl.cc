@@ -717,14 +717,16 @@ class RtciChromiumSocketBroker {
   }
 
   void CloseAll() {
+    state_->closing.store(true, std::memory_order_release);
     if (!network_thread_) {
       return;
     }
-    auto close_task = [this]() {
+    auto state = state_;
+    auto close_task = [state]() {
       std::unordered_map<int64_t, std::unique_ptr<SocketEntry>> to_close;
       {
-        std::lock_guard<std::mutex> lock(mutex_);
-        to_close.swap(sockets_);
+        std::lock_guard<std::mutex> lock(state->mutex);
+        to_close.swap(state->sockets);
       }
       for (auto& [id, entry] : to_close) {
         entry->closed.store(true, std::memory_order_release);
@@ -740,12 +742,12 @@ class RtciChromiumSocketBroker {
     if (network_thread_->IsCurrent()) {
       close_task();
     } else {
-      base::WaitableEvent done;
-      network_thread_->PostTask([&]() {
+      auto done = std::make_shared<base::WaitableEvent>();
+      network_thread_->PostTask([close_task = std::move(close_task), done]() {
         close_task();
-        done.Signal();
+        done->Signal();
       });
-      done.TimedWait(base::Seconds(2));
+      done->TimedWait(base::Seconds(2));
     }
   }
 
@@ -757,6 +759,13 @@ class RtciChromiumSocketBroker {
     std::atomic<bool> closed{false};
   };
 
+  struct BrokerState {
+    std::mutex mutex;
+    std::atomic<int64_t> next_socket_id{1};
+    std::atomic<bool> closing{false};
+    std::unordered_map<int64_t, std::unique_ptr<SocketEntry>> sockets;
+  };
+
   int64_t UdpBind(const char* local_ip,
                   uint16_t local_port,
                   RtciCrUdpRecvCallback on_recv,
@@ -765,7 +774,8 @@ class RtciChromiumSocketBroker {
                   size_t out_bound_ip_cap,
                   uint16_t* out_bound_port) {
     if (!network_thread_ || !socket_factory_ || !local_ip || !out_bound_ip ||
-        out_bound_ip_cap == 0 || !out_bound_port) {
+        out_bound_ip_cap == 0 || !out_bound_port ||
+        state_->closing.load(std::memory_order_acquire)) {
       return -1;
     }
     struct BindState {
@@ -776,12 +786,19 @@ class RtciChromiumSocketBroker {
       base::WaitableEvent done;
     };
     auto bind_state = std::make_shared<BindState>();
+    auto state = state_;
+    auto* factory = socket_factory_;
+    webrtc::Environment env = env_;
     const std::string ip_str(local_ip);
 
-    auto do_bind = [this, ip_str, local_port, on_recv, rust_socket_ctx,
-                    bind_state]() {
+    auto do_bind = [state, factory, env = std::move(env), ip_str, local_port,
+                    on_recv, rust_socket_ctx, bind_state]() {
+      if (state->closing.load(std::memory_order_acquire)) {
+        bind_state->done.Signal();
+        return;
+      }
       webrtc::SocketAddress local_addr(ip_str, local_port);
-      auto sock = socket_factory_->CreateUdpSocket(env_, local_addr, 0, 0);
+      auto sock = factory->CreateUdpSocket(env, local_addr, 0, 0);
       if (!sock) {
         bind_state->done.Signal();
         return;
@@ -821,7 +838,8 @@ class RtciChromiumSocketBroker {
                                src_port, payload.data(), payload.size(), ecn);
           });
 
-      const int64_t id = next_socket_id_.fetch_add(1, std::memory_order_acq_rel);
+      const int64_t id =
+          state->next_socket_id.fetch_add(1, std::memory_order_acq_rel);
       const bool already_bound =
           (sock->GetState() == webrtc::AsyncPacketSocket::STATE_BOUND &&
            sock->GetLocalAddress().port() != 0);
@@ -834,8 +852,8 @@ class RtciChromiumSocketBroker {
         }
         entry->socket = std::move(sock);
         {
-          std::lock_guard<std::mutex> lock(mutex_);
-          sockets_[id] = std::move(entry);
+          std::lock_guard<std::mutex> lock(state->mutex);
+          state->sockets[id] = std::move(entry);
         }
         bind_state->done.Signal();
         return;
@@ -861,8 +879,8 @@ class RtciChromiumSocketBroker {
 
       entry->socket = std::move(sock);
       {
-        std::lock_guard<std::mutex> lock(mutex_);
-        sockets_[id] = std::move(entry);
+        std::lock_guard<std::mutex> lock(state->mutex);
+        state->sockets[id] = std::move(entry);
       }
       {
         std::lock_guard<std::mutex> lock(bind_state->mutex);
@@ -909,7 +927,8 @@ class RtciChromiumSocketBroker {
                     const uint8_t* data,
                     size_t len,
                     uint8_t traffic_class) {
-    if (!network_thread_ || !dst_ip || (len > 0 && !data)) {
+    if (!network_thread_ || !dst_ip || (len > 0 && !data) ||
+        state_->closing.load(std::memory_order_acquire)) {
       return -1;
     }
     std::string ip_copy(dst_ip);
@@ -917,13 +936,17 @@ class RtciChromiumSocketBroker {
     if (len > 0) {
       buf.assign(data, data + len);
     }
-    auto send_task = [this, socket_id, ip_copy = std::move(ip_copy), dst_port,
+    auto state = state_;
+    auto send_task = [state, socket_id, ip_copy = std::move(ip_copy), dst_port,
                       buf = std::move(buf), traffic_class]() {
+      if (state->closing.load(std::memory_order_acquire)) {
+        return;
+      }
       webrtc::AsyncPacketSocket* sock = nullptr;
       {
-        std::lock_guard<std::mutex> lock(mutex_);
-        auto it = sockets_.find(socket_id);
-        if (it != sockets_.end() && it->second &&
+        std::lock_guard<std::mutex> lock(state->mutex);
+        auto it = state->sockets.find(socket_id);
+        if (it != state->sockets.end() && it->second &&
             !it->second->closed.load(std::memory_order_acquire)) {
           sock = it->second->socket.get();
         }
@@ -952,14 +975,15 @@ class RtciChromiumSocketBroker {
     if (!network_thread_) {
       return;
     }
-    auto close_one = [this, socket_id]() {
+    auto state = state_;
+    auto close_one = [state, socket_id]() {
       std::unique_ptr<SocketEntry> entry;
       {
-        std::lock_guard<std::mutex> lock(mutex_);
-        auto it = sockets_.find(socket_id);
-        if (it != sockets_.end()) {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        auto it = state->sockets.find(socket_id);
+        if (it != state->sockets.end()) {
           entry = std::move(it->second);
-          sockets_.erase(it);
+          state->sockets.erase(it);
         }
       }
       if (entry) {
@@ -975,12 +999,12 @@ class RtciChromiumSocketBroker {
     if (network_thread_->IsCurrent()) {
       close_one();
     } else {
-      base::WaitableEvent done;
-      network_thread_->PostTask([&]() {
+      auto done = std::make_shared<base::WaitableEvent>();
+      network_thread_->PostTask([close_one = std::move(close_one), done]() {
         close_one();
-        done.Signal();
+        done->Signal();
       });
-      done.TimedWait(base::Seconds(2));
+      done->TimedWait(base::Seconds(2));
     }
   }
 
@@ -993,19 +1017,31 @@ class RtciChromiumSocketBroker {
       std::string ip;
       int32_t prefix_len;
     };
-    std::vector<IfaceInfo> results;
-    auto collect = [&]() {
-      const auto nets = network_manager_->GetNetworks();
+    struct CollectState {
+      std::mutex mutex;
+      std::vector<IfaceInfo> results;
+      base::WaitableEvent done;
+    };
+    auto* nm = network_manager_;
+    const bool public_only = default_public_interface_only_;
+    auto state = state_;
+    auto collect_into = [nm, public_only, state](
+                            const std::shared_ptr<CollectState>& out) {
+      if (state->closing.load(std::memory_order_acquire)) {
+        return;
+      }
+      std::vector<IfaceInfo> local_results;
+      const auto nets = nm->GetNetworks();
       // Prefer a single primary default-route address (IPv4 first, IPv6
       // fallback on IPv6-only hosts) so each PeerConnection opens 1 sandboxed
       // Mojo P2PSocket instead of 2+, halving per-PC IPC + RecvSlab RSS.
       webrtc::IPAddress default_ip;
       bool have_default =
-          network_manager_->GetDefaultLocalAddress(AF_INET, &default_ip) &&
+          nm->GetDefaultLocalAddress(AF_INET, &default_ip) &&
           !default_ip.IsNil();
       if (!have_default) {
         have_default =
-            network_manager_->GetDefaultLocalAddress(AF_INET6, &default_ip) &&
+            nm->GetDefaultLocalAddress(AF_INET6, &default_ip) &&
             !default_ip.IsNil();
       }
       auto is_private_lan_ip = [](const std::string& ip_s) -> bool {
@@ -1030,7 +1066,7 @@ class RtciChromiumSocketBroker {
         const std::string ip_str = default_ip.ToString();
         if (!ip_str.empty() && ip_str != "0.0.0.0" && ip_str != "::" &&
             ip_str.rfind("fe80:", 0) != 0 && ip_str.rfind("FE80:", 0) != 0 &&
-            (!default_public_interface_only_ || !is_private_lan_ip(ip_str))) {
+            (!public_only || !is_private_lan_ip(ip_str))) {
           std::string iface_name = "default0";
           int32_t prefix_len = (default_ip.family() == AF_INET6) ? 64 : 24;
           for (const webrtc::Network* net : nets) {
@@ -1040,7 +1076,10 @@ class RtciChromiumSocketBroker {
               break;
             }
           }
-          results.push_back(IfaceInfo{std::move(iface_name), ip_str, prefix_len});
+          local_results.push_back(
+              IfaceInfo{std::move(iface_name), ip_str, prefix_len});
+          std::lock_guard<std::mutex> lock(out->mutex);
+          out->results = std::move(local_results);
           return;
         }
       }
@@ -1058,7 +1097,7 @@ class RtciChromiumSocketBroker {
         const std::string ip_str = ip.ToString();
         if (ip_str.empty() || ip_str == "0.0.0.0" || ip_str == "::" ||
             ip_str.rfind("fe80:", 0) == 0 || ip_str.rfind("FE80:", 0) == 0 ||
-            (default_public_interface_only_ && is_private_lan_ip(ip_str))) {
+            (public_only && is_private_lan_ip(ip_str))) {
           continue;
         }
         IfaceInfo info{net->name(), ip_str,
@@ -1070,26 +1109,36 @@ class RtciChromiumSocketBroker {
         }
       }
       if (first_v4) {
-        results.push_back(std::move(*first_v4));
+        local_results.push_back(std::move(*first_v4));
       } else if (first_v6) {
-        results.push_back(std::move(*first_v6));
+        local_results.push_back(std::move(*first_v6));
       }
+      std::lock_guard<std::mutex> lock(out->mutex);
+      out->results = std::move(local_results);
     };
     // Wait briefly (up to 150ms) if IpcNetworkManager hasn't received its
     // initial Mojo network list from the browser yet, preventing split-brain
     // where pc1 falls back to 127.0.0.1 while pc2 gets LAN IPs 2ms later.
+    std::vector<IfaceInfo> results;
     for (int attempt = 0; attempt < 15; ++attempt) {
-      results.clear();
-      if (network_thread_->IsCurrent()) {
-        collect();
+      if (state_->closing.load(std::memory_order_acquire)) {
         break;
       }
-      base::WaitableEvent done;
-      network_thread_->PostTask([&]() {
-        collect();
-        done.Signal();
+      auto collect_state = std::make_shared<CollectState>();
+      if (network_thread_->IsCurrent()) {
+        collect_into(collect_state);
+        results = std::move(collect_state->results);
+        break;
+      }
+      network_thread_->PostTask([collect_into, collect_state]() {
+        collect_into(collect_state);
+        collect_state->done.Signal();
       });
-      done.TimedWait(base::Seconds(1));
+      collect_state->done.TimedWait(base::Seconds(1));
+      {
+        std::lock_guard<std::mutex> lock(collect_state->mutex);
+        results = collect_state->results;
+      }
       if (!results.empty()) {
         break;
       }
@@ -1106,34 +1155,51 @@ class RtciChromiumSocketBroker {
                       uint16_t port,
                       RtciCrResolveCallback on_addr,
                       void* rust_ctx) {
-    if (!network_thread_ || !socket_factory_ || !host || !on_addr) {
+    if (!network_thread_ || !socket_factory_ || !host || !on_addr ||
+        state_->closing.load(std::memory_order_acquire)) {
       return -1;
     }
+    struct ResolveState {
+      std::mutex mutex;
+      std::vector<std::string> resolved_ips;
+      std::unique_ptr<webrtc::AsyncDnsResolverInterface> resolver;
+      base::WaitableEvent done;
+    };
+    auto resolve_state = std::make_shared<ResolveState>();
+    auto state = state_;
+    auto* factory = socket_factory_;
     const std::string host_str(host);
-    std::vector<std::string> resolved_ips;
-    auto done = std::make_shared<base::WaitableEvent>();
-    auto resolver_holder =
-        std::make_shared<std::unique_ptr<webrtc::AsyncDnsResolverInterface>>();
 
-    auto do_resolve = [&, done, resolver_holder]() {
-      *resolver_holder = socket_factory_->CreateAsyncDnsResolver();
-      if (!*resolver_holder) {
-        done->Signal();
+    auto do_resolve = [state, factory, host_str, port, resolve_state]() {
+      if (state->closing.load(std::memory_order_acquire)) {
+        resolve_state->done.Signal();
+        return;
+      }
+      resolve_state->resolver = factory->CreateAsyncDnsResolver();
+      if (!resolve_state->resolver) {
+        resolve_state->done.Signal();
         return;
       }
       webrtc::SocketAddress query(host_str, port);
-      (*resolver_holder)->Start(query, [&, done, resolver_holder]() {
-        if (*resolver_holder) {
+      resolve_state->resolver->Start(query, [resolve_state]() {
+        if (resolve_state->resolver) {
+          std::vector<std::string> ips;
           webrtc::SocketAddress out;
-          if ((*resolver_holder)->result().GetResolvedAddress(AF_INET, &out)) {
-            resolved_ips.push_back(out.ipaddr().ToString());
+          if (resolve_state->resolver->result().GetResolvedAddress(AF_INET,
+                                                                   &out)) {
+            ips.push_back(out.ipaddr().ToString());
           }
-          if ((*resolver_holder)->result().GetResolvedAddress(AF_INET6, &out)) {
-            resolved_ips.push_back(out.ipaddr().ToString());
+          if (resolve_state->resolver->result().GetResolvedAddress(AF_INET6,
+                                                                   &out)) {
+            ips.push_back(out.ipaddr().ToString());
           }
-          resolver_holder->reset();
+          {
+            std::lock_guard<std::mutex> lock(resolve_state->mutex);
+            resolve_state->resolved_ips = std::move(ips);
+          }
+          resolve_state->resolver.reset();
         }
-        done->Signal();
+        resolve_state->done.Signal();
       });
     };
 
@@ -1141,13 +1207,18 @@ class RtciChromiumSocketBroker {
       do_resolve();
     } else {
       network_thread_->PostTask(std::move(do_resolve));
-      done->TimedWait(base::Seconds(3));
+      resolve_state->done.TimedWait(base::Seconds(3));
     }
 
-    for (const auto& ip : resolved_ips) {
+    std::vector<std::string> ips;
+    {
+      std::lock_guard<std::mutex> lock(resolve_state->mutex);
+      ips = resolve_state->resolved_ips;
+    }
+    for (const auto& ip : ips) {
       on_addr(rust_ctx, ip.c_str(), port);
     }
-    return static_cast<int32_t>(resolved_ips.size());
+    return static_cast<int32_t>(ips.size());
   }
 
   static int64_t StaticUdpBind(void* broker_ud,
@@ -1206,9 +1277,7 @@ class RtciChromiumSocketBroker {
   webrtc::Environment env_;
   const bool default_public_interface_only_ = false;
 
-  std::mutex mutex_;
-  std::atomic<int64_t> next_socket_id_{1};
-  std::unordered_map<int64_t, std::unique_ptr<SocketEntry>> sockets_;
+  std::shared_ptr<BrokerState> state_ = std::make_shared<BrokerState>();
 };
 
 // ============================================================================
@@ -1642,17 +1711,19 @@ class RtciAudioSendPipeline : public webrtc::AudioTrackSinkInterface {
     if (stopped_.exchange(true, std::memory_order_acq_rel)) {
       return;
     }
-    base::WaitableEvent done;
-    encode_runner_->PostTask(
-        FROM_HERE,
-        base::BindOnce(
-            [](RtciAudioSendPipeline* self, base::WaitableEvent* ev) {
-              self->encoder_.reset();
-              self->pcm_accum_.clear();
-              ev->Signal();
-            },
-            base::Unretained(this), base::Unretained(&done)));
-    done.TimedWait(base::Seconds(2));
+    auto done = std::make_shared<base::WaitableEvent>();
+    if (encode_runner_->PostTask(
+            FROM_HERE,
+            base::BindOnce(
+                [](RtciAudioSendPipeline* self,
+                   std::shared_ptr<base::WaitableEvent> ev) {
+                  self->encoder_.reset();
+                  self->pcm_accum_.clear();
+                  ev->Signal();
+                },
+                base::Unretained(this), done))) {
+      done->TimedWait(base::Seconds(2));
+    }
   }
 
   // webrtc::AudioTrackSinkInterface:
@@ -1822,16 +1893,18 @@ class RtciAudioReceivePipeline {
     if (stopped_.exchange(true, std::memory_order_acq_rel)) {
       return;
     }
-    base::WaitableEvent done;
-    decode_runner_->PostTask(
-        FROM_HERE,
-        base::BindOnce(
-            [](RtciAudioReceivePipeline* self, base::WaitableEvent* ev) {
-              self->decoder_.reset();
-              ev->Signal();
-            },
-            base::Unretained(this), base::Unretained(&done)));
-    done.TimedWait(base::Seconds(2));
+    auto done = std::make_shared<base::WaitableEvent>();
+    if (decode_runner_->PostTask(
+            FROM_HERE,
+            base::BindOnce(
+                [](RtciAudioReceivePipeline* self,
+                   std::shared_ptr<base::WaitableEvent> ev) {
+                  self->decoder_.reset();
+                  ev->Signal();
+                },
+                base::Unretained(this), done))) {
+      done->TimedWait(base::Seconds(2));
+    }
   }
 
   void OnRtpPacket(uint32_t /*ssrc*/, std::vector<uint8_t> pkt) {
@@ -2189,20 +2262,22 @@ class RtciVideoSendPipeline
     if (stopped_.exchange(true, std::memory_order_acq_rel)) {
       return;
     }
-    base::WaitableEvent done;
-    encode_runner_->PostTask(
-        FROM_HERE,
-        base::BindOnce(
-            [](RtciVideoSendPipeline* self, base::WaitableEvent* ev) {
-              if (self->encoder_) {
-                self->encoder_->RegisterEncodeCompleteCallback(nullptr);
-                self->encoder_->Release();
-                self->encoder_.reset();
-              }
-              ev->Signal();
-            },
-            base::Unretained(this), base::Unretained(&done)));
-    done.TimedWait(base::Seconds(2));
+    auto done = std::make_shared<base::WaitableEvent>();
+    if (encode_runner_->PostTask(
+            FROM_HERE,
+            base::BindOnce(
+                [](RtciVideoSendPipeline* self,
+                   std::shared_ptr<base::WaitableEvent> ev) {
+                  if (self->encoder_) {
+                    self->encoder_->RegisterEncodeCompleteCallback(nullptr);
+                    self->encoder_->Release();
+                    self->encoder_.reset();
+                  }
+                  ev->Signal();
+                },
+                base::Unretained(this), done))) {
+      done->TimedWait(base::Seconds(2));
+    }
   }
 
   void RequestKeyFrame() {
@@ -2625,20 +2700,22 @@ class RtciVideoReceivePipeline : public webrtc::DecodedImageCallback {
     if (stopped_.exchange(true, std::memory_order_acq_rel)) {
       return;
     }
-    base::WaitableEvent done;
-    decode_runner_->PostTask(
-        FROM_HERE,
-        base::BindOnce(
-            [](RtciVideoReceivePipeline* self, base::WaitableEvent* ev) {
-              if (self->decoder_) {
-                self->decoder_->RegisterDecodeCompleteCallback(nullptr);
-                self->decoder_->Release();
-                self->decoder_.reset();
-              }
-              ev->Signal();
-            },
-            base::Unretained(this), base::Unretained(&done)));
-    done.TimedWait(base::Seconds(2));
+    auto done = std::make_shared<base::WaitableEvent>();
+    if (decode_runner_->PostTask(
+            FROM_HERE,
+            base::BindOnce(
+                [](RtciVideoReceivePipeline* self,
+                   std::shared_ptr<base::WaitableEvent> ev) {
+                  if (self->decoder_) {
+                    self->decoder_->RegisterDecodeCompleteCallback(nullptr);
+                    self->decoder_->Release();
+                    self->decoder_.reset();
+                  }
+                  ev->Signal();
+                },
+                base::Unretained(this), done))) {
+      done->TimedWait(base::Seconds(2));
+    }
   }
 
   void OnRtpPacket(uint32_t ssrc, std::vector<uint8_t> pkt) {

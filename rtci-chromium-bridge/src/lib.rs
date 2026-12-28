@@ -788,7 +788,7 @@ impl AsyncUdpSocket for ChromiumUdpSocket {
         }
         if guard.closed {
             return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::ConnectionReset,
+                io::ErrorKind::BrokenPipe,
                 "P2PSocketManager UDP socket closed",
             )));
         }

@@ -863,3 +863,75 @@ fn c_abi_socket_broker_and_video_rtp_stats_loopback() {
     }
     drop(broker);
 }
+
+#[test]
+fn rapid_lifecycle_and_shutdown_leave_zero_active_handles_or_spin() {
+    let _guard = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let factory = rtci_cr_factory_create();
+    assert!(!factory.is_null());
+
+    let cfg = CString::new(r#"{"bindAddresses":["127.0.0.1"],"mdnsSockets":false}"#).unwrap();
+    let start = Instant::now();
+
+    for i in 0..10 {
+        let pc = unsafe { rtci_cr_pc_create(factory, cfg.as_ptr(), ptr::null(), ptr::null_mut()) };
+        assert!(!pc.is_null(), "iteration {i}: pc create failed");
+
+        let dc_label = CString::new("probe").unwrap();
+        let dc_id = unsafe { rtci_cr_pc_create_data_channel(pc, dc_label.as_ptr(), true, -1, -1) };
+        assert!(dc_id >= 0, "iteration {i}: dc create failed");
+
+        let (mut offer_ptr, mut offer_len) = (ptr::null_mut(), 0usize);
+        assert_eq!(
+            unsafe { rtci_cr_pc_create_offer(pc, false, &mut offer_ptr, &mut offer_len) },
+            RtciCrStatus::Ok
+        );
+        assert_eq!(
+            unsafe { rtci_cr_pc_set_local_description(pc, RtciCrSdpType::Offer, offer_ptr) },
+            RtciCrStatus::Ok
+        );
+        unsafe { rtci_cr_string_free(offer_ptr, offer_len) };
+
+        // Exercise both close+destroy and abrupt destroy-without-close paths.
+        if i % 2 == 0 {
+            assert_eq!(unsafe { rtci_cr_pc_close(pc) }, RtciCrStatus::Ok);
+        }
+        let destroy_t0 = Instant::now();
+        unsafe { rtci_cr_pc_destroy(pc) };
+        assert!(
+            destroy_t0.elapsed() < Duration::from_secs(2),
+            "iteration {i}: rtci_cr_pc_destroy took {:?}",
+            destroy_t0.elapsed()
+        );
+    }
+
+    // Verify zero leaked PCs via engine metrics JSON.
+    let mp = rtci_cr_engine_metrics_json();
+    assert!(!mp.is_null());
+    let metrics_str = unsafe { CStr::from_ptr(mp) }.to_str().unwrap().to_string();
+    let ml = metrics_str.len();
+    unsafe { rtci_cr_string_free(mp, ml) };
+    let metrics: serde_json::Value = serde_json::from_str(&metrics_str).unwrap();
+    assert_eq!(
+        metrics["counters"]["peerConnectionsActive"], 0,
+        "all peer connections must be freed cleanly: {metrics_str}"
+    );
+
+    let factory_t0 = Instant::now();
+    unsafe { rtci_cr_factory_destroy(factory) };
+    assert!(
+        factory_t0.elapsed() < Duration::from_secs(3),
+        "rtci_cr_factory_destroy took {:?}",
+        factory_t0.elapsed()
+    );
+    let post_ptr = rtci_cr_engine_metrics_json();
+    let post_str = unsafe { CStr::from_ptr(post_ptr) }.to_str().unwrap().to_string();
+    unsafe { rtci_cr_string_free(post_ptr, post_str.len()) };
+    let post_val: serde_json::Value = serde_json::from_str(&post_str).unwrap();
+    assert_eq!(post_val["counters"]["factoriesActive"], 0);
+    assert!(
+        start.elapsed() < Duration::from_secs(15),
+        "10x lifecycle stress exceeded budget: {:?}",
+        start.elapsed()
+    );
+}
